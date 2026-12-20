@@ -515,7 +515,7 @@ impl App {
                 Task::none()
             }
             Message::Search => {
-                let q = self.query.trim();
+                let q = self.query.trim().to_owned();
                 if q.is_empty() {
                     return Task::none();
                 }

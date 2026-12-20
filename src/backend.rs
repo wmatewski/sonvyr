@@ -120,7 +120,7 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
             if q.get("state") != Some(&client.oauth.state) {
                 continue;
             }
-            return Ok((
+            return Ok::<_, String>((
                 q.get("code").cloned().filter(|_| !q.contains_key("error")),
                 stream,
             ));
