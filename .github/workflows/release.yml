@@ -1,5 +1,6 @@
 name: Windows release
 on:
+  workflow_dispatch:
   push:
     tags: ['v*']
 permissions:
@@ -15,7 +16,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (cargo +stable metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag must match Cargo.toml" }
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Tag must match Cargo.toml" }
           "SONVYR_VERSION=$version" >> $env:GITHUB_ENV
       - name: Test and build
         run: |
@@ -32,4 +33,10 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME target/Sonvyr-Setup.exe --verify-tag --generate-notes
+        run: |
+          $tag = "v$env:SONVYR_VERSION"
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            gh release create $tag target/Sonvyr-Setup.exe --verify-tag --generate-notes
+          } else {
+            gh release create $tag target/Sonvyr-Setup.exe --target $env:GITHUB_SHA --generate-notes
+          }
