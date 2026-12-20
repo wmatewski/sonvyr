@@ -2,7 +2,15 @@ name: Windows CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'website/**'
+      - '.github/workflows/pages.yml'
+      - '.github/workflows/ci.yml'
   pull_request:
+    paths-ignore:
+      - 'website/**'
+      - '.github/workflows/pages.yml'
+      - '.github/workflows/ci.yml'
 permissions:
   contents: read
 concurrency:
