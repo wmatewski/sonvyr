@@ -61,7 +61,9 @@ pub async fn start(
 }
 
 fn explain(error: &str) -> String {
-    if error.starts_with("Spotify returned 403") {
+    if error.contains("Restriction violated") || error.contains("restriction violated") {
+        "Wybrane urządzenie Spotify odmówiło tego polecenia. Wybierz inne urządzenie w Spotify Connect lub uruchom Sonvyr Desktop.".into()
+    } else if error.starts_with("Spotify returned 403") {
         "Spotify odmówiło odtwarzania. Sprawdź konto Premium, uprawnienia aplikacji i wybrane urządzenie.".into()
     } else if error.starts_with("Spotify returned 404") {
         "Brak aktywnego urządzenia. Wybierz urządzenie w Spotify Connect.".into()

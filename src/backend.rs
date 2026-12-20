@@ -241,8 +241,20 @@ pub async fn api(
             .get("retry-after")
             .and_then(|x| x.to_str().ok())
             .unwrap_or("");
+        let retry = retry.to_owned();
+        let detail = response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+            .unwrap_or_default();
         return Err(format!(
-            "Spotify returned {status}{}",
+            "Spotify returned {status}{}{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            },
             if retry.is_empty() {
                 String::new()
             } else {
