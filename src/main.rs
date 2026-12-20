@@ -271,6 +271,12 @@ impl App {
                                 if b.len() > 2_000_000 {
                                     return None;
                                 }
+                                if !matches!(
+                                    ::image::guess_format(&b).ok()?,
+                                    ::image::ImageFormat::Jpeg | ::image::ImageFormat::Png
+                                ) {
+                                    return None;
+                                }
                                 Some(b.to_vec())
                             }
                             .await;
