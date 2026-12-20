@@ -28,6 +28,7 @@ pub struct Settings {
     pub normalization: bool,
     pub gapless: bool,
     pub check_updates: bool,
+    pub animations: bool,
 }
 
 impl Default for Settings {
@@ -40,6 +41,7 @@ impl Default for Settings {
             normalization: false,
             gapless: true,
             check_updates: true,
+            animations: true,
         }
     }
 }
@@ -224,6 +226,7 @@ pub async fn api(
         .timeout(Duration::from_secs(25))
         .build()
         .map_err(|e| e.to_string())?;
+    let expects_json = method == reqwest::Method::GET;
     let mut request = http
         .request(method, format!("https://api.spotify.com/v1{path}"))
         .bearer_auth(token);
@@ -250,7 +253,13 @@ pub async fn api(
     if status == reqwest::StatusCode::NO_CONTENT {
         return Ok(Value::Null);
     }
-    response.json().await.map_err(|e| e.to_string())
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    // Player commands can succeed with an empty 200 response.
+    if bytes.is_empty() || !expects_json {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| "Spotify zwróciło nieprawidłową odpowiedź. Spróbuj ponownie.".into())
 }
 
 pub fn duration(ms: u64) -> String {

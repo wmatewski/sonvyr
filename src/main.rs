@@ -17,7 +17,10 @@ use iced::{
 };
 use rspotify::AuthCodePkceSpotify;
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 const BG: Color = Color::from_rgb(0.055, 0.065, 0.10);
 const SIDE: Color = Color::from_rgb(0.075, 0.085, 0.13);
@@ -142,6 +145,10 @@ struct App {
     queue: Vec<Item>,
     search_kind: String,
     playlist_name: String,
+    transition_started: Option<Instant>,
+    transition: f32,
+    playback_anchor: Option<(Instant, u64)>,
+    visual_phase: f32,
 }
 
 #[derive(Clone)]
@@ -156,6 +163,7 @@ enum Message {
     Normalization(bool),
     Gapless(bool),
     CheckUpdates(bool),
+    Animations(bool),
     ResetSettings,
     DismissNotice,
     Login,
@@ -178,6 +186,7 @@ enum Message {
     Local,
     LocalReady(Result<(), String>),
     Tick,
+    Frame,
     Art(String, Option<Vec<u8>>),
     CheckUpdate,
     UpdateChecked(Result<Option<String>, String>),
@@ -223,6 +232,10 @@ impl Default for App {
             queue: vec![],
             search_kind: "track".into(),
             playlist_name: String::new(),
+            transition_started: None,
+            transition: 1.0,
+            playback_anchor: None,
+            visual_phase: 0.0,
         }
     }
 }
@@ -247,12 +260,28 @@ fn main() -> iced::Result {
     )
     .title("Sonvyr")
     .theme(|_: &App| Theme::Dark)
-    .subscription(|_: &App| iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick))
+    .subscription(|app: &App| {
+        let tick = iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick);
+        let frame =
+            if app.preferences.animations && (app.transition_started.is_some() || app.playing) {
+                iced::time::every(Duration::from_millis(33)).map(|_| Message::Frame)
+            } else {
+                iced::Subscription::none()
+            };
+        iced::Subscription::batch([tick, frame])
+    })
     .window_size((1200.0, 780.0))
     .run()
 }
 
 impl App {
+    fn animate_navigation(&mut self) {
+        if !self.preferences.animations {
+            return;
+        }
+        self.transition_started = Some(Instant::now());
+        self.transition = 0.0;
+    }
     fn save_preferences(&mut self) -> Task<Message> {
         self.notice = match backend::save_settings(&self.preferences) {
             Ok(()) => "Ustawienia zapisane.".into(),
@@ -344,6 +373,9 @@ impl App {
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Go(page) => {
+                if self.page != page {
+                    self.animate_navigation();
+                }
                 self.notice.clear();
                 if matches!(
                     page,
@@ -406,6 +438,14 @@ impl App {
                 self.preferences.check_updates = value;
                 self.save_preferences()
             }
+            Message::Animations(value) => {
+                self.preferences.animations = value;
+                if !value {
+                    self.transition_started = None;
+                    self.transition = 1.0;
+                }
+                self.save_preferences()
+            }
             Message::ResetSettings => {
                 self.preferences = backend::Settings::default();
                 self.save_preferences()
@@ -441,6 +481,7 @@ impl App {
                         self.client = Some(c);
                         self.notice = "Konto Spotify połączone. Miłego słuchania!".into();
                         self.page = Page::Home;
+                        self.animate_navigation();
                         self.refresh()
                     }
                     Err(e) => {
@@ -477,6 +518,9 @@ impl App {
                 let q = self.query.trim();
                 if q.is_empty() {
                     return Task::none();
+                }
+                if self.page != Page::Search {
+                    self.animate_navigation();
                 }
                 self.page = Page::Search;
                 let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
@@ -594,6 +638,11 @@ impl App {
                     "playback" => {
                         self.playing = v["is_playing"].as_bool().unwrap_or(false);
                         self.progress = v["progress_ms"].as_u64().unwrap_or(0);
+                        self.playback_anchor = if self.playing {
+                            Some((Instant::now(), self.progress))
+                        } else {
+                            None
+                        };
                         self.shuffle = v["shuffle_state"].as_bool().unwrap_or(false);
                         self.repeat = string(&v, "repeat_state");
                         if let Some(vol) = v["device"]["volume_percent"].as_f64() {
@@ -767,17 +816,29 @@ impl App {
                 self.get("devices", "/me/player/devices")
             }
             Message::Tick => {
-                if self.playing {
-                    self.progress = self
-                        .progress
-                        .saturating_add(3000)
-                        .min(self.current.as_ref().map_or(0, |i| i.duration));
-                }
                 if self.client.is_some() {
                     self.get("playback", "/me/player")
                 } else {
                     Task::none()
                 }
+            }
+            Message::Frame => {
+                let now = Instant::now();
+                if let Some(start) = self.transition_started {
+                    let t = (now.duration_since(start).as_secs_f32() / 0.24).clamp(0.0, 1.0);
+                    self.transition = 1.0 - (1.0 - t).powi(3);
+                    if t >= 1.0 {
+                        self.transition_started = None;
+                    }
+                }
+                if let Some((anchor, position)) = self.playback_anchor {
+                    self.progress = position
+                        .saturating_add(now.duration_since(anchor).as_millis() as u64)
+                        .min(self.current.as_ref().map_or(0, |i| i.duration));
+                    self.visual_phase =
+                        (now.duration_since(anchor).as_secs_f32() * 5.0) % std::f32::consts::TAU;
+                }
+                Task::none()
             }
             Message::Art(url, Some(bytes)) => {
                 self.art.insert(url, image::Handle::from_bytes(bytes));
@@ -1217,6 +1278,7 @@ impl App {
                     ].spacing(12).into()),
                     SettingsTab::Appearance => settings_card("Wygląd interfejsu", column![
                         toggler(self.preferences.compact).label("Zwarta lista utworów").on_toggle(Message::Compact),
+                        toggler(self.preferences.animations).label("Animacje i płynne przejścia").on_toggle(Message::Animations),
                         text("Kolor akcentu").color(WHITE),
                         row![action_button("Miętowy", Message::Accent("mint".into())),
                             action_button("Fioletowy", Message::Accent("violet".into())),
@@ -1276,10 +1338,18 @@ impl App {
         .padding([10, 24])
         .width(FILL)
         .style(|_| surface(SIDE, 0.0));
-        let body = container(scrollable(container(content).padding([24, 28])).height(FILL))
-            .width(FILL)
-            .height(FILL)
-            .style(|_| surface(BG, 0.0));
+        let body = container(
+            scrollable(container(content).padding(iced::Padding {
+                top: 24.0 + 14.0 * (1.0 - self.transition),
+                right: 28.0,
+                bottom: 24.0,
+                left: 28.0,
+            }))
+            .height(FILL),
+        )
+        .width(FILL)
+        .height(FILL)
+        .style(|_| surface(BG, 0.0));
         let main = column![header, body].width(FILL).height(FILL);
         let current = self.current.clone().unwrap_or_default();
         let info = row![
@@ -1294,7 +1364,12 @@ impl App {
                 .color(WHITE),
                 text(current.subtitle.clone()).size(12).color(MUTED)
             ]
-            .spacing(3)
+            .spacing(3),
+            if self.playing {
+                equalizer(self.visual_phase, self.preferences.animations)
+            } else {
+                row![].into()
+            }
         ]
         .spacing(10)
         .align_y(Vertical::Center)
@@ -1420,6 +1495,19 @@ fn settings_card<'a>(title: &str, content: Element<'a, Message>) -> Element<'a, 
         .padding(24)
         .style(|_| surface(PANEL, 16.0))
         .into()
+}
+fn equalizer(phase: f32, animated: bool) -> Element<'static, Message> {
+    let mut bars = row![].spacing(3).align_y(Vertical::Center);
+    for index in 0..4 {
+        let height = if animated {
+            7.0 + 5.0 * (phase + index as f32 * 1.4).sin().abs()
+        } else {
+            9.0
+        };
+        bars = bars
+            .push(container(Space::new().width(3).height(height)).style(|_| surface(ACCENT, 2.0)));
+    }
+    bars.into()
 }
 fn icon_button(
     icon: &str,
