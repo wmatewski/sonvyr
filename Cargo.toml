@@ -21,6 +21,10 @@ semver = "1"
 directories = "6"
 rand = "0.10"
 
+[build-dependencies]
+# librespot 0.8.0 requires the pre-9.1 vergen API. Remove when upstream fixes it.
+vergen = "=9.0.6"
+
 [profile.release]
 opt-level = "z"
 lto = "thin"

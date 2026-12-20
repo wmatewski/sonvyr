@@ -120,7 +120,7 @@ struct App {
     queue: Vec<Item>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Message {
     Go(Page),
     Query(String),
