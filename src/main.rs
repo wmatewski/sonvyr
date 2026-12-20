@@ -183,22 +183,24 @@ impl Default for App {
 }
 
 fn main() -> iced::Result {
-    iced::application(App::title, App::update, App::view)
-        .theme(|_| Theme::Dark)
-        .subscription(|_| iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick))
-        .window_size((1200.0, 780.0))
-        .run_with(|| {
+    iced::application(
+        || {
             (
                 App::default(),
                 Task::perform(updater::check(), Message::UpdateChecked),
             )
-        })
+        },
+        App::update,
+        App::view,
+    )
+    .title("Sonvyr")
+    .theme(|_| Theme::Dark)
+    .subscription(|_| iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick))
+    .window_size((1200.0, 780.0))
+    .run()
 }
 
 impl App {
-    fn title(&self) -> String {
-        "Sonvyr".into()
-    }
     fn request(
         &self,
         key: &str,
