@@ -5,7 +5,8 @@ Sonvyr is an independent, open-source Windows music desk built with Rust, Iced, 
 ## Features
 
 - Browse saved tracks, playlists and recently played music.
-- Search tracks, manage the active queue and control playback, volume, shuffle and repeat.
+- Search tracks, albums, artists and playlists, browse releases, and create or add tracks to playlists.
+- Manage the active queue and control playback, volume, shuffle and repeat.
 - Select Spotify Connect devices and optionally start the local librespot player.
 - Install per user with a Windows installer, Start menu shortcuts and an entry in Installed apps.
 - Check GitHub Releases on startup and install verified updates from Settings.

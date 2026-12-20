@@ -59,6 +59,8 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
             "user-library-modify",
             "playlist-read-private",
             "playlist-read-collaborative",
+            "playlist-modify-private",
+            "playlist-modify-public",
             "user-read-playback-state",
             "user-modify-playback-state",
             "user-read-currently-playing",
