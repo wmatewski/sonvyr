@@ -6,7 +6,7 @@ Unicode true
   !define VERSION "0.1.0"
 !endif
 Name "Sonvyr"
-OutFile "../target/Sonvyr-Setup.exe"
+OutFile "${__FILEDIR__}\..\target\Sonvyr-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Sonvyr"
 InstallDirRegKey HKCU "Software\Sonvyr" "InstallDir"
 RequestExecutionLevel user
@@ -24,7 +24,7 @@ SetCompressor /SOLID lzma
 Section "Sonvyr"
   SetShellVarContext current
   SetOutPath "$INSTDIR"
-  File "../target/release/sonvyr.exe"
+  File "${__FILEDIR__}\..\target\release\sonvyr.exe"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Sonvyr" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sonvyr" "DisplayName" "Sonvyr"
