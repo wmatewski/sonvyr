@@ -1,3 +1,4 @@
+use crate::session_store;
 use directories::ProjectDirs;
 use rspotify::{
     AuthCodePkceSpotify, Credentials, OAuth,
@@ -14,6 +15,7 @@ use url::Url;
 
 pub const REDIRECT: &str = "http://127.0.0.1:8898/callback";
 pub const REPOSITORY: &str = "wmatewski/sonvyr";
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Settings {
@@ -68,7 +70,12 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
         state: format!("{:032x}", rand::random::<u128>()),
         ..Default::default()
     };
-    let mut client = AuthCodePkceSpotify::new(Credentials::new(id.trim(), ""), oauth);
+    let config = rspotify::Config {
+        token_cached: false,
+        ..Default::default()
+    };
+    let mut client =
+        AuthCodePkceSpotify::with_config(Credentials::new(id.trim(), ""), oauth, config);
     let auth_url = client.get_authorize_url(None).map_err(|e| e.to_string())?;
     webbrowser::open(&auth_url).map_err(|e| format!("Cannot open browser: {e}"))?;
     let result = tokio::time::timeout(Duration::from_secs(180), async {
@@ -93,7 +100,41 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
         .request_token(&result)
         .await
         .map_err(|e| format!("Spotify authorization failed: {e}"))?;
+    session_store::activate();
+    if let Some(token) = client.get_token().lock().await.as_ref() {
+        let _ = session_store::save(token);
+    }
     Ok(client)
+}
+
+pub async fn restore(id: String) -> Option<AuthCodePkceSpotify> {
+    if id.trim().is_empty() {
+        return None;
+    }
+    let token = session_store::load()?;
+    let oauth = OAuth {
+        redirect_uri: REDIRECT.into(),
+        ..Default::default()
+    };
+    let config = rspotify::Config {
+        token_cached: false,
+        ..Default::default()
+    };
+    let client = AuthCodePkceSpotify::from_token_with_config(
+        token,
+        Credentials::new(id.trim(), ""),
+        oauth,
+        config,
+    );
+    if client.auto_reauth().await.is_err() {
+        session_store::clear();
+        return None;
+    }
+    session_store::activate();
+    if let Some(token) = client.get_token().lock().await.as_ref() {
+        let _ = session_store::save(token);
+    }
+    Some(client)
 }
 
 pub async fn api(
@@ -105,17 +146,18 @@ pub async fn api(
     if !path.starts_with('/') || path.starts_with("//") {
         return Err("Invalid API path".into());
     }
-    client
-        .auto_reauth()
-        .await
-        .map_err(|e| format!("Session expired: {e}"))?;
-    let token = client
-        .get_token()
-        .lock()
-        .await
-        .as_ref()
-        .map(|t| t.access_token.clone())
-        .ok_or("Please sign in again.")?;
+    let token = {
+        let _refresh = REFRESH_LOCK.lock().await;
+        client
+            .auto_reauth()
+            .await
+            .map_err(|e| format!("Session expired: {e}"))?;
+        let guard = client.get_token();
+        let guard = guard.lock().await;
+        let token = guard.as_ref().ok_or("Please sign in again.")?;
+        let _ = session_store::save(token);
+        token.access_token.clone()
+    };
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
         .build()

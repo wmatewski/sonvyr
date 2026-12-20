@@ -17,6 +17,8 @@ Sonvyr is an independent, open-source Windows music desk built with Rust, Iced, 
 3. Enter the application's Client ID in Sonvyr Settings and choose **Sign in with Spotify**. The browser handles authorization using PKCE. No client secret is needed.
 4. If your application is in Development Mode, add authorized accounts in the dashboard. Spotify controls access and quotas.
 
+The Web API session is encrypted with Windows DPAPI for the current user and restored on startup. Signing out removes the saved Web API session.
+
 Playback requires a Spotify Premium account and an available Connect device. The optional local player uses librespot's separate browser authorization and may be affected by Spotify service changes. Its reusable credentials are stored in the current user's local application data directory. Sign-out stops the player. Remove the `connect` directory in Sonvyr's local data to forget its cached credentials.
 
 Sonvyr is unofficial and has no affiliation with Spotify. Spotify and its marks belong to their respective owners. Use is subject to the [Spotify Developer Policy](https://developer.spotify.com/policy) and [Developer Terms](https://developer.spotify.com/terms). Spotify may require written permission for products that replace its core experience. Development Mode is intended for personal use.
@@ -32,6 +34,8 @@ cargo build --release --locked
 ```
 
 The installer is written to `target/Sonvyr-Setup.exe`. The app stores settings and local-player credentials under the current user's local application data. Uninstalling preserves this data.
+
+The build pins `vergen` 9.0.6 because librespot 0.8.0's published build script is incompatible with vergen 9.1. Remove the pin after upgrading to a fixed librespot release.
 
 ## Updates
 

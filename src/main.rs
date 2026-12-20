@@ -2,6 +2,7 @@
 
 mod backend;
 mod local_player;
+mod session_store;
 mod updater;
 
 use iced::{
@@ -104,6 +105,8 @@ struct App {
     playlists: Vec<Item>,
     recent: Vec<Item>,
     results: Vec<Item>,
+    playlist_tracks: Vec<Item>,
+    next_pages: HashMap<String, String>,
     devices: Vec<Item>,
     art: HashMap<String, image::Handle>,
     current: Option<Item>,
@@ -128,6 +131,7 @@ enum Message {
     Save,
     Login,
     Logged(Result<AuthCodePkceSpotify, String>),
+    Restored(Option<AuthCodePkceSpotify>),
     Logout,
     Search,
     Response(String, Result<Value, String>),
@@ -151,6 +155,7 @@ enum Message {
     Shuffle,
     Repeat,
     Enqueue(String),
+    More(String),
 }
 
 impl Default for App {
@@ -164,6 +169,8 @@ impl Default for App {
             playlists: vec![],
             recent: vec![],
             results: vec![],
+            playlist_tracks: vec![],
+            next_pages: HashMap::new(),
             devices: vec![],
             art: HashMap::new(),
             current: None,
@@ -185,9 +192,14 @@ impl Default for App {
 fn main() -> iced::Result {
     iced::application(
         || {
+            let app = App::default();
+            let restore = Task::perform(backend::restore(app.client_id.clone()), Message::Restored);
             (
-                App::default(),
-                Task::perform(updater::check(), Message::UpdateChecked),
+                app,
+                Task::batch([
+                    restore,
+                    Task::perform(updater::check(), Message::UpdateChecked),
+                ]),
             )
         },
         App::update,
@@ -273,6 +285,10 @@ impl App {
         match msg {
             Message::Go(page) => {
                 self.notice.clear();
+                if matches!(page, Page::Playlist(..)) {
+                    self.playlist_tracks.clear();
+                    self.next_pages.remove("playlist");
+                }
                 let task = match &page {
                     Page::Playlist(id, _) => {
                         self.get("playlist", &format!("/playlists/{id}/items?limit=50"))
@@ -325,8 +341,14 @@ impl App {
                     }
                 }
             }
+            Message::Restored(Some(client)) if self.client.is_none() && !self.busy => {
+                self.client = Some(client);
+                self.refresh()
+            }
+            Message::Restored(_) => Task::none(),
             Message::Logout => {
                 local_player::stop();
+                session_store::clear();
                 self.client = None;
                 self.current = None;
                 self.playing = false;
@@ -365,6 +387,25 @@ impl App {
                     }
                 };
                 let mut art_list = Vec::new();
+                let base_key = key.trim_end_matches("_more");
+                let page = if base_key == "search" {
+                    &v["tracks"]
+                } else {
+                    &v
+                };
+                if let Some(next) = page["next"].as_str() {
+                    if let Ok(url) = url::Url::parse(next) {
+                        if url.scheme() == "https" && url.host_str() == Some("api.spotify.com") {
+                            if let Some(path) =
+                                url.as_str().strip_prefix("https://api.spotify.com/v1")
+                            {
+                                self.next_pages.insert(base_key.into(), path.into());
+                            }
+                        }
+                    }
+                } else {
+                    self.next_pages.remove(base_key);
+                }
                 match key.as_str() {
                     "profile" => self.user = string(&v, "display_name"),
                     "saved" => {
@@ -384,8 +425,20 @@ impl App {
                         art_list = self.results.clone();
                     }
                     "playlist" => {
-                        self.results = items(&v);
-                        art_list = self.results.clone();
+                        self.playlist_tracks = items(&v);
+                        art_list = self.playlist_tracks.clone();
+                    }
+                    "saved_more" => {
+                        art_list = items(&v);
+                        self.saved.extend(art_list.clone());
+                    }
+                    "playlists_more" => {
+                        art_list = items(&v);
+                        self.playlists.extend(art_list.clone());
+                    }
+                    "playlist_more" => {
+                        art_list = items(&v);
+                        self.playlist_tracks.extend(art_list.clone());
                     }
                     "devices" => {
                         self.devices = v["devices"]
@@ -499,6 +552,18 @@ impl App {
                     &format!("/me/player/queue?uri={encoded}"),
                     None,
                 )
+            }
+            Message::More(key) => {
+                if let Some(path) = self.next_pages.get(&key) {
+                    self.request(
+                        &format!("{key}_more"),
+                        reqwest::Method::GET,
+                        path.clone(),
+                        None,
+                    )
+                } else {
+                    Task::none()
+                }
             }
             Message::Like => {
                 if let Some(i) = &self.current {
@@ -746,13 +811,31 @@ impl App {
                 for (n, i) in self.saved.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
                 }
+                if self.next_pages.contains_key("saved") {
+                    content = content.push(action_button(
+                        "More saved tracks",
+                        Message::More("saved".into()),
+                    ));
+                }
+                if self.next_pages.contains_key("playlists") {
+                    content = content.push(action_button(
+                        "More playlists",
+                        Message::More("playlists".into()),
+                    ));
+                }
             }
             Page::Playlist(_, name) => {
                 content = content
                     .push(text("PLAYLIST").size(11).color(ACCENT))
                     .push(text(name.clone()).size(32).color(WHITE));
-                for (n, i) in self.results.iter().enumerate() {
+                for (n, i) in self.playlist_tracks.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
+                }
+                if self.next_pages.contains_key("playlist") {
+                    content = content.push(action_button(
+                        "More tracks",
+                        Message::More("playlist".into()),
+                    ));
                 }
             }
             Page::Devices => {
