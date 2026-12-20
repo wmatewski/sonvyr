@@ -101,8 +101,10 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
         .await
         .map_err(|e| format!("Spotify authorization failed: {e}"))?;
     session_store::activate();
-    if let Some(token) = client.get_token().lock().await.as_ref() {
-        let _ = session_store::save(token);
+    if let Ok(guard) = client.get_token().lock().await {
+        if let Some(token) = guard.as_ref() {
+            let _ = session_store::save(token);
+        }
     }
     Ok(client)
 }
@@ -131,8 +133,10 @@ pub async fn restore(id: String) -> Option<AuthCodePkceSpotify> {
         return None;
     }
     session_store::activate();
-    if let Some(token) = client.get_token().lock().await.as_ref() {
-        let _ = session_store::save(token);
+    if let Ok(guard) = client.get_token().lock().await {
+        if let Some(token) = guard.as_ref() {
+            let _ = session_store::save(token);
+        }
     }
     Some(client)
 }
@@ -153,7 +157,7 @@ pub async fn api(
             .await
             .map_err(|e| format!("Session expired: {e}"))?;
         let guard = client.get_token();
-        let guard = guard.lock().await;
+        let guard = guard.lock().await.map_err(|_| "Token lock failed")?;
         let token = guard.as_ref().ok_or("Please sign in again.")?;
         let _ = session_store::save(token);
         token.access_token.clone()

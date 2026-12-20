@@ -6,7 +6,7 @@ mod session_store;
 mod updater;
 
 use iced::{
-    Background, Border, Color, Element, Length, Subscription, Task, Theme,
+    Background, Border, Color, Element, Length, Task, Theme,
     alignment::{Horizontal, Vertical},
     widget::{Space, button, column, container, image, row, scrollable, slider, text, text_input},
 };
@@ -206,8 +206,8 @@ fn main() -> iced::Result {
         App::view,
     )
     .title("Sonvyr")
-    .theme(|_| Theme::Dark)
-    .subscription(|_| iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick))
+    .theme(|_: &App| Theme::Dark)
+    .subscription(|_: &App| iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick))
     .window_size((1200.0, 780.0))
     .run()
 }
@@ -937,7 +937,7 @@ impl App {
             controls,
             row![
                 text(backend::duration(self.progress)).size(11).color(MUTED),
-                slider(0.0..=1.0, fraction, Message::Seek).step(0.01),
+                slider(0.0..=1.0, fraction, Message::Seek).step(0.01_f32),
                 text(backend::duration(current.duration))
                     .size(11)
                     .color(MUTED)
@@ -950,7 +950,7 @@ impl App {
         .width(Length::FillPortion(3));
         let volume = column![
             text("Volume").size(11).color(MUTED),
-            slider(0.0..=1.0, self.volume, Message::Volume).step(0.05)
+            slider(0.0..=1.0, self.volume, Message::Volume).step(0.05_f32)
         ]
         .spacing(4)
         .width(Length::FillPortion(1));

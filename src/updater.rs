@@ -92,7 +92,10 @@ pub async fn install() -> Result<(), String> {
     if bytes.len() > 200_000_000 {
         return Err("Installer is too large".into());
     }
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if digest != expected.to_ascii_lowercase() {
         return Err("Installer checksum mismatch".into());
     }
