@@ -1,0 +1,44 @@
+name: Restore Windows Rust build cache
+description: Restore Cargo downloads and completed debug and release artifacts.
+inputs:
+  profile:
+    description: Cargo build profile used by the workflow
+    required: true
+  lock-hash:
+    description: Hash of Cargo.lock
+    required: true
+outputs:
+  key:
+    description: Unique key for saving this run's cache
+    value: ${{ steps.key.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: pwsh
+      env:
+        LOCK_HASH: ${{ inputs.lock-hash }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = (rustc +stable -Vv) -join "`n"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($version)
+        $compiler = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        $base = "sonvyr-rust-v2-${{ runner.os }}-${{ runner.arch }}-$compiler"
+        $prefix = "$base-$env:PROFILE"
+        $key = "$prefix-$env:LOCK_HASH-${{ github.run_id }}-${{ github.run_attempt }}"
+        "key=$key" >> $env:GITHUB_OUTPUT
+        "prefix=$prefix" >> $env:GITHUB_OUTPUT
+        "base=$base" >> $env:GITHUB_OUTPUT
+    - uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.key.outputs.prefix }}-${{ inputs.lock-hash }}-
+          ${{ steps.key.outputs.prefix }}-
+          ${{ steps.key.outputs.base }}-
