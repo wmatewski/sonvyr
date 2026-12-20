@@ -13,10 +13,11 @@ Sonvyr is an independent, open-source Windows music desk built with Rust, Iced, 
 
 ## Spotify setup
 
-1. Create an application in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
-2. Register `http://127.0.0.1:8898/callback` as a redirect URI.
-3. Enter the application's Client ID in Sonvyr Settings and choose **Sign in with Spotify**. The browser handles authorization using PKCE. No client secret is needed.
-4. If your application is in Development Mode, add authorized accounts in the dashboard. Spotify controls access and quotas.
+Choose **Zaloguj się przez Spotify** on the home screen. The browser handles authorization using PKCE. The application uses its built-in Spotify Client ID and needs no client secret.
+
+Maintainers can change `CLIENT_ID` in `src/backend.rs`. The Spotify application must register `http://127.0.0.1:8898/callback` as a redirect URI. Development Mode accounts must be authorized in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+
+Click any track row to play it. When no Connect device is active, Sonvyr can start its local player and prompt for its separate librespot authorization. This behavior, list density and accent colors are configurable in Settings.
 
 The Web API session is encrypted with Windows DPAPI for the current user and restored on startup. Signing out removes the saved Web API session.
 

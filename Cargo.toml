@@ -1,12 +1,12 @@
 [package]
 name = "sonvyr"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "An independent native desktop music companion for Spotify"
 
 [dependencies]
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 librespot = "0.8"
 librespot-oauth = "0.8"

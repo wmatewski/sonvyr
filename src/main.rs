@@ -1,18 +1,26 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod backend;
+mod icons;
 mod local_player;
+mod playback;
 mod session_store;
 mod updater;
 
 use iced::{
     Background, Border, Color, Element, Length, Task, Theme,
     alignment::{Horizontal, Vertical},
-    widget::{Space, button, column, container, image, row, scrollable, slider, text, text_input},
+    widget::{
+        Space, button, column, container, image, row, scrollable, slider, text, text_input,
+        toggler, tooltip,
+    },
 };
 use rspotify::AuthCodePkceSpotify;
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 const BG: Color = Color::from_rgb(0.055, 0.065, 0.10);
 const SIDE: Color = Color::from_rgb(0.075, 0.085, 0.13);
@@ -35,6 +43,15 @@ enum Page {
     Queue,
     Devices,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Account,
+    Playback,
+    Appearance,
+    Updates,
+    About,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -102,7 +119,9 @@ fn items(v: &Value) -> Vec<Item> {
 struct App {
     page: Page,
     client: Option<AuthCodePkceSpotify>,
-    client_id: String,
+    preferences: backend::Settings,
+    settings_tab: SettingsTab,
+    play_pending: bool,
     query: String,
     saved: Vec<Item>,
     playlists: Vec<Item>,
@@ -126,14 +145,27 @@ struct App {
     queue: Vec<Item>,
     search_kind: String,
     playlist_name: String,
+    transition_started: Option<Instant>,
+    transition: f32,
+    playback_anchor: Option<(Instant, u64)>,
+    visual_phase: f32,
 }
 
 #[derive(Clone)]
 enum Message {
     Go(Page),
     Query(String),
-    ClientId(String),
-    Save,
+    SettingsTab(SettingsTab),
+    Compact(bool),
+    LocalFallback(bool),
+    Accent(String),
+    Bitrate(u16),
+    Normalization(bool),
+    Gapless(bool),
+    CheckUpdates(bool),
+    Animations(bool),
+    ResetSettings,
+    DismissNotice,
     Login,
     Logged(Result<AuthCodePkceSpotify, String>),
     Restored(Option<AuthCodePkceSpotify>),
@@ -143,6 +175,7 @@ enum Message {
     Response(String, Result<Value, String>),
     Action(String, reqwest::Method, String, Option<Value>),
     Play(Item),
+    PlaybackStarted(Result<(), String>),
     Toggle,
     Next,
     Previous,
@@ -153,6 +186,7 @@ enum Message {
     Local,
     LocalReady(Result<(), String>),
     Tick,
+    Frame,
     Art(String, Option<Vec<u8>>),
     CheckUpdate,
     UpdateChecked(Result<Option<String>, String>),
@@ -172,7 +206,9 @@ impl Default for App {
         Self {
             page: Page::Home,
             client: None,
-            client_id: backend::settings().client_id,
+            preferences: backend::settings(),
+            settings_tab: SettingsTab::Account,
+            play_pending: false,
             query: String::new(),
             saved: vec![],
             playlists: vec![],
@@ -196,6 +232,10 @@ impl Default for App {
             queue: vec![],
             search_kind: "track".into(),
             playlist_name: String::new(),
+            transition_started: None,
+            transition: 1.0,
+            playback_anchor: None,
+            visual_phase: 0.0,
         }
     }
 }
@@ -204,26 +244,58 @@ fn main() -> iced::Result {
     iced::application(
         || {
             let app = App::default();
-            let restore = Task::perform(backend::restore(app.client_id.clone()), Message::Restored);
-            (
-                app,
-                Task::batch([
-                    restore,
-                    Task::perform(updater::check(), Message::UpdateChecked),
-                ]),
-            )
+            let restore = Task::perform(
+                backend::restore(backend::CLIENT_ID.into()),
+                Message::Restored,
+            );
+            let update = if app.preferences.check_updates {
+                Task::perform(updater::check(), Message::UpdateChecked)
+            } else {
+                Task::none()
+            };
+            (app, Task::batch([restore, update]))
         },
         App::update,
         App::view,
     )
     .title("Sonvyr")
     .theme(|_: &App| Theme::Dark)
-    .subscription(|_: &App| iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick))
+    .subscription(|app: &App| {
+        let tick = iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick);
+        let frame =
+            if app.preferences.animations && (app.transition_started.is_some() || app.playing) {
+                iced::time::every(Duration::from_millis(33)).map(|_| Message::Frame)
+            } else {
+                iced::Subscription::none()
+            };
+        iced::Subscription::batch([tick, frame])
+    })
     .window_size((1200.0, 780.0))
     .run()
 }
 
 impl App {
+    fn animate_navigation(&mut self) {
+        if !self.preferences.animations {
+            return;
+        }
+        self.transition_started = Some(Instant::now());
+        self.transition = 0.0;
+    }
+    fn save_preferences(&mut self) -> Task<Message> {
+        self.notice = match backend::save_settings(&self.preferences) {
+            Ok(()) => "Ustawienia zapisane.".into(),
+            Err(e) => format!("Nie udało się zapisać ustawień: {e}"),
+        };
+        Task::none()
+    }
+    fn accent(&self) -> Color {
+        match self.preferences.accent.as_str() {
+            "violet" => Color::from_rgb(0.75, 0.65, 1.0),
+            "blue" => Color::from_rgb(0.48, 0.76, 1.0),
+            _ => ACCENT,
+        }
+    }
     fn request(
         &self,
         key: &str,
@@ -301,6 +373,9 @@ impl App {
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Go(page) => {
+                if self.page != page {
+                    self.animate_navigation();
+                }
                 self.notice.clear();
                 if matches!(
                     page,
@@ -330,15 +405,64 @@ impl App {
                 self.query = q;
                 Task::none()
             }
-            Message::ClientId(id) => {
-                self.client_id = id;
+            Message::SettingsTab(tab) => {
+                self.settings_tab = tab;
+                self.notice.clear();
                 Task::none()
             }
-            Message::Save => {
-                self.notice = match backend::save_settings(self.client_id.trim()) {
-                    Ok(()) => "Settings saved.".into(),
+            Message::Compact(value) => {
+                self.preferences.compact = value;
+                self.save_preferences()
+            }
+            Message::LocalFallback(value) => {
+                self.preferences.local_fallback = value;
+                self.save_preferences()
+            }
+            Message::Accent(value) => {
+                self.preferences.accent = value;
+                self.save_preferences()
+            }
+            Message::Bitrate(value) => {
+                self.preferences.bitrate = value;
+                self.save_preferences()
+            }
+            Message::Normalization(value) => {
+                self.preferences.normalization = value;
+                self.save_preferences()
+            }
+            Message::Gapless(value) => {
+                self.preferences.gapless = value;
+                self.save_preferences()
+            }
+            Message::CheckUpdates(value) => {
+                self.preferences.check_updates = value;
+                self.save_preferences()
+            }
+            Message::Animations(value) => {
+                self.preferences.animations = value;
+                if !value {
+                    self.transition_started = None;
+                    self.transition = 1.0;
+                }
+                self.save_preferences()
+            }
+            Message::ResetSettings => {
+                self.preferences = backend::Settings::default();
+                self.save_preferences()
+            }
+            Message::DismissNotice => {
+                self.notice.clear();
+                Task::none()
+            }
+            Message::PlaybackStarted(result) => {
+                self.play_pending = false;
+                self.notice = match result {
+                    Ok(()) => String::new(),
                     Err(e) => e,
                 };
+                if self.notice.is_empty() {
+                    return self.get("playback", "/me/player");
+                }
                 Task::none()
             }
             Message::Login => {
@@ -346,8 +470,8 @@ impl App {
                     return Task::none();
                 }
                 self.busy = true;
-                self.notice = "Complete authorization in your browser.".into();
-                let id = self.client_id.clone();
+                self.notice = "Dokończ logowanie w otwartej karcie przeglądarki.".into();
+                let id = backend::CLIENT_ID.into();
                 Task::perform(backend::login(id), Message::Logged)
             }
             Message::Logged(r) => {
@@ -355,9 +479,9 @@ impl App {
                 match r {
                     Ok(c) => {
                         self.client = Some(c);
-                        self.notice.clear();
+                        self.notice = "Konto Spotify połączone. Miłego słuchania!".into();
                         self.page = Page::Home;
-                        let _ = backend::save_settings(self.client_id.trim());
+                        self.animate_navigation();
                         self.refresh()
                     }
                     Err(e) => {
@@ -387,14 +511,18 @@ impl App {
                 self.queue.clear();
                 self.user.clear();
                 self.page = Page::Home;
-                self.notice = "Signed out.".into();
+                self.notice = "Wylogowano z konta Spotify.".into();
                 Task::none()
             }
             Message::Search => {
-                let q = self.query.trim();
+                let q = self.query.trim().to_owned();
                 if q.is_empty() {
                     return Task::none();
                 }
+                if self.page != Page::Search {
+                    self.animate_navigation();
+                }
+                self.page = Page::Search;
                 let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
                 self.get(
                     "search",
@@ -510,6 +638,11 @@ impl App {
                     "playback" => {
                         self.playing = v["is_playing"].as_bool().unwrap_or(false);
                         self.progress = v["progress_ms"].as_u64().unwrap_or(0);
+                        self.playback_anchor = if self.playing {
+                            Some((Instant::now(), self.progress))
+                        } else {
+                            None
+                        };
                         self.shuffle = v["shuffle_state"].as_bool().unwrap_or(false);
                         self.repeat = string(&v, "repeat_state");
                         if let Some(vol) = v["device"]["volume_percent"].as_f64() {
@@ -530,17 +663,37 @@ impl App {
                 self.fetch_art(&art_list)
             }
             Message::Play(i) => {
-                if i.uri.starts_with("spotify:playlist:") || i.uri.starts_with("spotify:album:") {
-                    return self.command(
-                        reqwest::Method::PUT,
-                        "/me/player/play",
-                        Some(json!({"context_uri":i.uri})),
-                    );
+                if self.play_pending {
+                    return Task::none();
                 }
-                self.command(
-                    reqwest::Method::PUT,
-                    "/me/player/play",
-                    Some(json!({"uris":[i.uri]})),
+                let Some(client) = self.client.clone() else {
+                    self.page = Page::Settings;
+                    self.settings_tab = SettingsTab::Account;
+                    self.notice = "Zaloguj się, aby odtwarzać muzykę.".into();
+                    return Task::none();
+                };
+                let body = if i.uri.starts_with("spotify:playlist:")
+                    || i.uri.starts_with("spotify:album:")
+                {
+                    json!({"context_uri":i.uri})
+                } else if let Page::Playlist(id, _) | Page::Album(id, _) = &self.page {
+                    let kind = if matches!(self.page, Page::Playlist(..)) {
+                        "playlist"
+                    } else {
+                        "album"
+                    };
+                    json!({"context_uri":format!("spotify:{kind}:{id}"),"offset":{"uri":i.uri}})
+                } else {
+                    json!({"uris":[i.uri]})
+                };
+                self.play_pending = true;
+                self.notice =
+                    "Uruchamianie odtwarzania… Jeśli potrzeba, zaloguj odtwarzacz w przeglądarce."
+                        .into();
+                let fallback = self.preferences.local_fallback;
+                Task::perform(
+                    playback::start(client, body, fallback),
+                    Message::PlaybackStarted,
                 )
             }
             Message::Toggle => self.command(
@@ -663,17 +816,29 @@ impl App {
                 self.get("devices", "/me/player/devices")
             }
             Message::Tick => {
-                if self.playing {
-                    self.progress = self
-                        .progress
-                        .saturating_add(3000)
-                        .min(self.current.as_ref().map_or(0, |i| i.duration));
-                }
                 if self.client.is_some() {
                     self.get("playback", "/me/player")
                 } else {
                     Task::none()
                 }
+            }
+            Message::Frame => {
+                let now = Instant::now();
+                if let Some(start) = self.transition_started {
+                    let t = (now.duration_since(start).as_secs_f32() / 0.24).clamp(0.0, 1.0);
+                    self.transition = 1.0 - (1.0 - t).powi(3);
+                    if t >= 1.0 {
+                        self.transition_started = None;
+                    }
+                }
+                if let Some((anchor, position)) = self.playback_anchor {
+                    self.progress = position
+                        .saturating_add(now.duration_since(anchor).as_millis() as u64)
+                        .min(self.current.as_ref().map_or(0, |i| i.duration));
+                    self.visual_phase =
+                        (now.duration_since(anchor).as_secs_f32() * 5.0) % std::f32::consts::TAU;
+                }
+                Task::none()
             }
             Message::Art(url, Some(bytes)) => {
                 self.art.insert(url, image::Handle::from_bytes(bytes));
@@ -725,12 +890,17 @@ impl App {
                 .into()
         }
     }
-    fn nav<'a>(&self, label: &'a str, page: Page) -> Element<'a, Message> {
+    fn nav(&self, icon: &str, label: &str, page: Page) -> Element<'_, Message> {
         let active = self.page == page;
         button(
-            text(label)
-                .size(15)
-                .color(if active { ACCENT } else { MUTED }),
+            row![
+                icons::element(icon, if active { "#8cf5cb" } else { "#a1abc1" }, 19.0),
+                text(label.to_owned())
+                    .size(15)
+                    .color(if active { self.accent() } else { MUTED })
+            ]
+            .spacing(13)
+            .align_y(Vertical::Center),
         )
         .width(FILL)
         .padding([11, 14])
@@ -749,7 +919,7 @@ impl App {
             None
         };
         if let Some(page) = destination {
-            return container(
+            return button(
                 row![
                     self.art(i, 44.0),
                     column![
@@ -757,20 +927,20 @@ impl App {
                         text(i.subtitle.clone()).size(12).color(MUTED)
                     ]
                     .width(FILL),
-                    action_button("Open", Message::Go(page))
+                    text("Otwórz  ›").size(13).color(self.accent())
                 ]
                 .spacing(12)
                 .align_y(Vertical::Center),
             )
-            .padding([7, 10])
-            .style(|_| surface(PANEL, 8.0))
+            .padding([10, 12])
+            .style(|_, s| button_style(PANEL, s))
             .width(FILL)
+            .on_press(Message::Go(page))
             .into();
         }
-        let item = i.clone();
         let line = row![
-            container(text(format!("{:02}", n + 1)).size(12).color(MUTED)).width(30),
-            self.art(i, 44.0),
+            container(text(format!("{:02}", n + 1)).size(12).color(MUTED)).width(26),
+            self.art(i, 46.0),
             column![
                 text(i.name.clone()).size(15).color(WHITE),
                 text(i.subtitle.clone()).size(12).color(MUTED)
@@ -778,31 +948,60 @@ impl App {
             .spacing(3)
             .width(FILL),
             text(backend::duration(i.duration)).size(12).color(MUTED),
-            action_button("▶", Message::Play(item)),
-            action_button("+", Message::Enqueue(i.uri.clone())),
-            action_button("Add to…", Message::Go(Page::AddToPlaylist(i.uri.clone()))),
         ]
         .spacing(12)
         .align_y(Vertical::Center);
-        container(line)
-            .padding([7, 10])
-            .style(|_| surface(PANEL, 8.0))
+        let play = button(line)
             .width(FILL)
-            .into()
+            .padding([if self.preferences.compact { 5 } else { 9 }, 10])
+            .style(|_, s| button_style(PANEL, s))
+            .on_press(Message::Play(i.clone()));
+        container(
+            row![
+                play,
+                icon_button("play", "Odtwórz", Message::Play(i.clone()), true),
+                icon_button(
+                    "queue",
+                    "Do kolejki",
+                    Message::Enqueue(i.uri.clone()),
+                    false
+                ),
+                icon_button(
+                    "plus",
+                    "Do playlisty",
+                    Message::Go(Page::AddToPlaylist(i.uri.clone())),
+                    false
+                )
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .width(FILL)
+        .into()
     }
     fn view(&self) -> Element<'_, Message> {
         let mut sidebar = column![
-            text("◈  SONVYR").size(23).color(ACCENT),
-            text("NATIVE MUSIC DESK").size(10).color(MUTED),
-            Space::new().height(22),
-            self.nav("⌂   Home", Page::Home),
-            self.nav("⌕   Search", Page::Search),
-            self.nav("▤   Your library", Page::Library),
-            self.nav("◉   Devices", Page::Devices),
-            self.nav("≡   Queue", Page::Queue),
-            self.nav("⚙   Settings", Page::Settings),
-            Space::new().height(15),
-            text("PLAYLISTS").size(10).color(MUTED),
+            row![
+                container(icons::element("music", "#10251f", 23.0))
+                    .padding(8)
+                    .style(move |_| surface(self.accent(), 13.0)),
+                text("Sonvyr").size(26).color(WHITE)
+            ]
+            .spacing(11)
+            .align_y(Vertical::Center),
+            Space::new().height(20),
+            self.nav("home", "Start", Page::Home),
+            self.nav("search", "Szukaj", Page::Search),
+            self.nav("library", "Biblioteka", Page::Library),
+            Space::new().height(9),
+            text("ODTWARZANIE").size(10).color(MUTED),
+            self.nav("devices", "Urządzenia", Page::Devices),
+            self.nav("queue", "Kolejka", Page::Queue),
+            Space::new().height(9),
+            text("PREFERENCJE").size(10).color(MUTED),
+            self.nav("settings", "Ustawienia", Page::Settings),
+            Space::new().height(12),
+            text("TWOJE PLAYLISTY").size(10).color(MUTED),
         ]
         .spacing(5);
         let mut playlists = column![].spacing(3);
@@ -819,86 +1018,106 @@ impl App {
         sidebar = sidebar.push(scrollable(playlists).height(FILL));
         let side = container(sidebar)
             .padding(18)
-            .width(215)
+            .width(220)
             .height(FILL)
             .style(|_| surface(SIDE, 0.0));
-        let mut content = column![].spacing(16);
+        let mut content = column![].spacing(18);
         if self.update.is_some() {
             content = content.push(
                 row![
-                    text("A Sonvyr update is available.")
+                    text("Dostępna jest aktualizacja Sonvyr.")
                         .color(ACCENT)
                         .width(FILL),
-                    action_button("Install update", Message::Install)
+                    action_button("Zainstaluj", Message::Install)
                 ]
                 .align_y(Vertical::Center),
             );
         }
         if !self.notice.is_empty() {
             content = content.push(
-                container(text(self.notice.clone()).size(14).color(ACCENT))
-                    .padding(12)
-                    .width(FILL)
-                    .style(|_| surface(PANEL, 8.0)),
+                container(
+                    row![
+                        icons::element("music", "#8cf5cb", 19.0),
+                        text(self.notice.clone()).size(14).color(WHITE).width(FILL),
+                        icon_button("close", "Zamknij komunikat", Message::DismissNotice, false)
+                    ]
+                    .spacing(12)
+                    .align_y(Vertical::Center),
+                )
+                .padding(14)
+                .width(FILL)
+                .style(|_| surface(PANEL, 8.0)),
             );
         }
         match &self.page {
             Page::Home => {
                 let greeting = if self.user.is_empty() {
-                    "Your music desk".into()
+                    "Twoja przestrzeń muzyczna".into()
                 } else {
-                    format!("Welcome, {}", self.user)
+                    format!("Witaj, {}", self.user)
                 };
-                let hero = column![
-                    text("SONVYR  /  HOME").size(11).color(ACCENT),
-                    text(greeting).size(35).color(WHITE),
-                    text("A quiet place for your Spotify library and playback.")
-                        .size(15)
-                        .color(MUTED),
+                let hero = row![
+                    column![
+                        text("TWÓJ MUZYCZNY PULS").size(11).color(self.accent()),
+                        text(greeting).size(36).color(WHITE),
+                        text("Odkrywaj muzykę i słuchaj na swoim urządzeniu.")
+                            .size(15)
+                            .color(MUTED)
+                    ]
+                    .spacing(9)
+                    .width(FILL),
+                    self.art(self.recent.first().unwrap_or(&Item::default()), 108.0)
                 ]
-                .spacing(8);
+                .spacing(18)
+                .align_y(Vertical::Center);
                 content = content.push(
                     container(hero)
-                        .padding(24)
+                        .padding(26)
                         .width(FILL)
-                        .style(|_| surface(CARD, 16.0)),
+                        .style(|_| hero_surface()),
                 );
                 if self.client.is_none() {
                     content = content
                         .push(
-                            text("Connect your Spotify account to get started.")
+                            text("Połącz konto Spotify, aby otworzyć bibliotekę.")
                                 .size(17)
                                 .color(WHITE),
                         )
                         .push(action_button(
-                            "Set up Spotify login",
-                            Message::Go(Page::Settings),
+                            if self.busy {
+                                "Logowanie…"
+                            } else {
+                                "Zaloguj się przez Spotify"
+                            },
+                            Message::Login,
                         ));
                 } else {
-                    content = content.push(text("Recently played").size(22).color(WHITE));
+                    content = content.push(text("Ostatnio słuchane").size(24).color(WHITE));
                     for (n, i) in self.recent.iter().take(6).enumerate() {
                         content = content.push(self.track_row(i, n));
                     }
-                    content = content.push(text("Your playlists").size(22).color(WHITE));
+                    content = content.push(text("Twoje playlisty").size(24).color(WHITE));
                     content = content.push(self.playlist_grid());
                 }
             }
             Page::Search => {
-                content = content.push(text("Search").size(32).color(WHITE)).push(
-                    row![
-                        text_input("Artists, tracks, albums…", &self.query)
-                            .on_input(Message::Query)
-                            .on_submit(Message::Search)
-                            .padding(12),
-                        action_button("Search", Message::Search)
-                    ]
-                    .spacing(10),
-                );
+                content = content
+                    .push(text("Szukaj muzyki").size(34).color(WHITE))
+                    .push(
+                        row![
+                            text_input("Artyści, utwory, albumy…", &self.query)
+                                .on_input(Message::Query)
+                                .on_submit(Message::Search)
+                                .padding(12),
+                            action_button("Szukaj", Message::Search)
+                        ]
+                        .spacing(10),
+                    );
                 content = content.push(
                     row![
-                        action_button("Tracks", Message::SearchKind("track".into())),
-                        action_button("Albums", Message::SearchKind("album".into())),
-                        action_button("Artists", Message::SearchKind("artist".into())),
+                        action_button("Utwory", Message::SearchKind("track".into())),
+                        action_button("Albumy", Message::SearchKind("album".into())),
+                        action_button("Artyści", Message::SearchKind("artist".into())),
                         action_button("Playlists", Message::SearchKind("playlist".into()))
                     ]
                     .spacing(8),
@@ -909,37 +1128,37 @@ impl App {
             }
             Page::Library => {
                 content = content
-                    .push(text("Your library").size(32).color(WHITE))
+                    .push(text("Twoja biblioteka").size(34).color(WHITE))
                     .push(
                         row![
-                            text_input("New playlist name", &self.playlist_name)
+                            text_input("Nazwa nowej playlisty", &self.playlist_name)
                                 .on_input(Message::PlaylistName)
                                 .on_submit(Message::CreatePlaylist)
                                 .padding(10),
-                            action_button("Create playlist", Message::CreatePlaylist)
+                            action_button("Utwórz playlistę", Message::CreatePlaylist)
                         ]
                         .spacing(8),
                     )
                     .push(self.playlist_grid())
-                    .push(text("Saved tracks").size(21).color(WHITE));
+                    .push(text("Polubione utwory").size(24).color(WHITE));
                 for (n, i) in self.saved.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
                 }
                 if self.next_pages.contains_key("saved") {
                     content = content.push(action_button(
-                        "More saved tracks",
+                        "Więcej utworów",
                         Message::More("saved".into()),
                     ));
                 }
                 if self.next_pages.contains_key("playlists") {
                     content = content.push(action_button(
-                        "More playlists",
+                        "Więcej playlist",
                         Message::More("playlists".into()),
                     ));
                 }
             }
             Page::AddToPlaylist(uri) => {
-                content = content.push(text("Add to playlist").size(32).color(WHITE));
+                content = content.push(text("Dodaj do playlisty").size(34).color(WHITE));
                 for p in &self.playlists {
                     content = content.push(action_button(
                         &p.name,
@@ -978,9 +1197,23 @@ impl App {
                 }
             }
             Page::Devices => {
-                content = content.push(text("Spotify Connect").size(32).color(WHITE))
-                    .push(text("Choose an available playback device. Local playback requires Spotify Premium.").size(15).color(MUTED))
-                    .push(action_button(if self.local_starting {"Starting…"} else {"Enable Sonvyr Desktop"},Message::Local));
+                content = content
+                    .push(text("Spotify Connect").size(34).color(WHITE))
+                    .push(
+                        text(
+                            "Wybierz urządzenie odtwarzające. Odtwarzanie wymaga Spotify Premium.",
+                        )
+                        .size(15)
+                        .color(MUTED),
+                    )
+                    .push(action_button(
+                        if self.local_starting {
+                            "Uruchamianie…"
+                        } else {
+                            "Uruchom Sonvyr Desktop"
+                        },
+                        Message::Local,
+                    ));
                 for d in &self.devices {
                     if !d.id.is_empty() {
                         content = content.push(
@@ -988,7 +1221,7 @@ impl App {
                                 text(format!("{}  ·  {}", d.name, d.subtitle))
                                     .color(WHITE)
                                     .width(FILL),
-                                action_button("Transfer", Message::Device(d.id.clone()))
+                                action_button("Przełącz", Message::Device(d.id.clone()))
                             ]
                             .spacing(12)
                             .align_y(Vertical::Center),
@@ -998,38 +1231,132 @@ impl App {
             }
             Page::Queue => {
                 content = content
-                    .push(text("Play queue").size(32).color(WHITE))
-                    .push(text("Upcoming tracks on the active Connect device.").color(MUTED));
+                    .push(text("Kolejka odtwarzania").size(34).color(WHITE))
+                    .push(text("Następne utwory na aktywnym urządzeniu Connect.").color(MUTED));
                 for (n, i) in self.queue.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
                 }
             }
             Page::Settings => {
-                content = content.push(text("Settings").size(32).color(WHITE))
-                    .push(text("Spotify authorization").size(21).color(WHITE))
-                    .push(text("Create an app in the Spotify Developer Dashboard. Register http://127.0.0.1:8898/callback as its redirect URI.").size(14).color(MUTED))
-                    .push(text_input("Spotify Client ID",&self.client_id).on_input(Message::ClientId).padding(12))
-                    .push(row![action_button("Save",Message::Save),
-                        action_button(if self.client.is_some() {"Sign out"} else {"Sign in with Spotify"},
-                            if self.client.is_some() {Message::Logout} else {Message::Login})].spacing(10))
-                    .push(Space::new().height(15)).push(text("Updates").size(21).color(WHITE))
-                    .push(text(format!("Installed version {}",env!("CARGO_PKG_VERSION"))).color(MUTED))
-                    .push(action_button("Check for updates",Message::CheckUpdate));
-                if self.update.is_some() {
-                    content = content.push(action_button("Install update", Message::Install));
-                }
+                content = content
+                    .push(text("Ustawienia").size(34).color(WHITE))
+                    .push(
+                        text("Dostosuj Sonvyr do swojego sposobu słuchania.")
+                            .size(15)
+                            .color(MUTED),
+                    )
+                    .push(
+                        row![
+                            self.settings_tab_button("Konto", SettingsTab::Account),
+                            self.settings_tab_button("Odtwarzanie", SettingsTab::Playback),
+                            self.settings_tab_button("Wygląd", SettingsTab::Appearance),
+                            self.settings_tab_button("Aktualizacje", SettingsTab::Updates),
+                            self.settings_tab_button("O aplikacji", SettingsTab::About)
+                        ]
+                        .spacing(8),
+                    );
+                let panel: Element<'_, Message> = match self.settings_tab {
+                    SettingsTab::Account => settings_card("Konto Spotify", column![
+                        text(if self.client.is_some() { format!("Połączono · {}", if self.user.is_empty() {"Spotify"} else {&self.user}) } else {"Konto nie jest połączone".into()}).color(ACCENT),
+                        text("Autoryzacja odbywa się bezpiecznie w przeglądarce Spotify.").color(MUTED),
+                        action_button(if self.client.is_some() {"Wyloguj się"} else if self.busy {"Logowanie…"} else {"Zaloguj się przez Spotify"},
+                            if self.client.is_some() {Message::Logout} else {Message::Login})
+                    ].spacing(12).into()),
+                    SettingsTab::Playback => settings_card("Odtwarzanie", column![
+                        toggler(self.preferences.local_fallback).label("Automatycznie uruchamiaj lokalny odtwarzacz, gdy brak urządzenia")
+                            .on_toggle(Message::LocalFallback),
+                        text("Przy pierwszym uruchomieniu lokalny odtwarzacz może poprosić o osobną autoryzację Spotify.").color(MUTED),
+                        text("Jakość lokalnego dźwięku").size(17).color(WHITE),
+                        row![action_button("96 kb/s", Message::Bitrate(96)),
+                            action_button("160 kb/s", Message::Bitrate(160)),
+                            action_button("320 kb/s", Message::Bitrate(320))].spacing(8),
+                        text(format!("Wybrano {} kb/s", self.preferences.bitrate)).color(ACCENT),
+                        toggler(self.preferences.normalization).label("Normalizacja głośności").on_toggle(Message::Normalization),
+                        toggler(self.preferences.gapless).label("Odtwarzanie bez przerw").on_toggle(Message::Gapless),
+                        text("Ustawienia dźwięku lokalnego obowiązują po ponownym uruchomieniu Sonvyr.").size(13).color(MUTED),
+                        action_button("Urządzenia Spotify Connect", Message::Go(Page::Devices))
+                    ].spacing(12).into()),
+                    SettingsTab::Appearance => settings_card("Wygląd interfejsu", column![
+                        toggler(self.preferences.compact).label("Zwarta lista utworów").on_toggle(Message::Compact),
+                        toggler(self.preferences.animations).label("Animacje i płynne przejścia").on_toggle(Message::Animations),
+                        text("Kolor akcentu").color(WHITE),
+                        row![action_button("Miętowy", Message::Accent("mint".into())),
+                            action_button("Fioletowy", Message::Accent("violet".into())),
+                            action_button("Niebieski", Message::Accent("blue".into()))].spacing(8),
+                        text(format!("Wybrany akcent: {}", match self.preferences.accent.as_str() {"violet" => "fioletowy", "blue" => "niebieski", _ => "miętowy"})).color(MUTED),
+                        action_button("Przywróć ustawienia domyślne", Message::ResetSettings)
+                    ].spacing(12).into()),
+                    SettingsTab::Updates => settings_card("Aktualizacje", column![
+                        text(format!("Zainstalowana wersja {}", env!("CARGO_PKG_VERSION"))).color(MUTED),
+                        toggler(self.preferences.check_updates).label("Sprawdzaj aktualizacje przy uruchomieniu").on_toggle(Message::CheckUpdates),
+                        action_button("Sprawdź aktualizacje", Message::CheckUpdate),
+                        if self.update.is_some() { action_button("Zainstaluj aktualizację", Message::Install) } else { text("Aktualizacje pochodzą z wydań GitHub.").size(13).color(MUTED).into() }
+                    ].spacing(12).into()),
+                    SettingsTab::About => settings_card("Sonvyr", column![
+                        text("Niezależny, otwartoźródłowy klient muzyczny na Windows.").color(MUTED),
+                        text(format!("Wersja {} · Rust / Iced / librespot / rspotify", env!("CARGO_PKG_VERSION"))).color(WHITE),
+                        text("Sonvyr nie jest powiązany ze Spotify.").color(MUTED)
+                    ].spacing(12).into()),
+                };
+                content = content.push(panel);
             }
         }
-        let main = container(scrollable(container(content).padding(24)).height(FILL))
-            .width(FILL)
-            .height(FILL)
-            .style(|_| surface(BG, 0.0));
+        let header = container(
+            row![
+                row![
+                    icons::element("search", "#a1abc1", 19.0),
+                    text_input("Szukaj w Spotify…", &self.query)
+                        .on_input(Message::Query)
+                        .on_submit(Message::Search)
+                        .padding(10)
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center)
+                .width(Length::Fixed(340.0)),
+                Space::new().width(FILL),
+                button(
+                    row![
+                        icons::element("settings", "#a1abc1", 18.0),
+                        text(if self.user.is_empty() {
+                            "Konto"
+                        } else {
+                            &self.user
+                        })
+                        .size(14)
+                        .color(WHITE)
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center)
+                )
+                .padding([9, 12])
+                .style(|_, s| button_style(CARD, s))
+                .on_press(Message::Go(Page::Settings))
+            ]
+            .spacing(12)
+            .align_y(Vertical::Center),
+        )
+        .padding([10, 24])
+        .width(FILL)
+        .style(|_| surface(SIDE, 0.0));
+        let body = container(
+            scrollable(container(content).padding(iced::Padding {
+                top: 24.0 + 14.0 * (1.0 - self.transition),
+                right: 28.0,
+                bottom: 24.0,
+                left: 28.0,
+            }))
+            .height(FILL),
+        )
+        .width(FILL)
+        .height(FILL)
+        .style(|_| surface(BG, 0.0));
+        let main = column![header, body].width(FILL).height(FILL);
         let current = self.current.clone().unwrap_or_default();
         let info = row![
             self.art(&current, 50.0),
             column![
                 text(if current.name.is_empty() {
-                    "Nothing playing".into()
+                    "Nic nie gra".into()
                 } else {
                     current.name.clone()
                 })
@@ -1037,36 +1364,40 @@ impl App {
                 .color(WHITE),
                 text(current.subtitle.clone()).size(12).color(MUTED)
             ]
-            .spacing(3)
+            .spacing(3),
+            if self.playing {
+                equalizer(self.visual_phase, self.preferences.animations)
+            } else {
+                row![].into()
+            }
         ]
         .spacing(10)
         .align_y(Vertical::Center)
         .width(Length::FillPortion(2));
         let controls = row![
-            action_button("◀", Message::Previous),
-            action_button(if self.playing { "Ⅱ" } else { "▶" }, Message::Toggle),
-            action_button("▶|", Message::Next),
-            action_button("♡", Message::Like),
-            action_button(
-                if self.shuffle {
-                    "Shuffle ✓"
-                } else {
-                    "Shuffle"
-                },
-                Message::Shuffle
+            icon_button("shuffle", "Losowo", Message::Shuffle, self.shuffle),
+            icon_button("previous", "Poprzedni", Message::Previous, false),
+            icon_button(
+                if self.playing { "pause" } else { "play" },
+                "Odtwórz / pauza",
+                Message::Toggle,
+                true
             ),
-            action_button(
+            icon_button("next", "Następny", Message::Next, false),
+            icon_button(
+                "repeat",
                 if self.repeat == "track" {
-                    "Repeat 1"
-                } else if self.repeat == "context" {
-                    "Repeat ✓"
+                    "Powtarzaj utwór"
                 } else {
-                    "Repeat"
+                    "Powtarzaj"
                 },
-                Message::Repeat
-            )
+                Message::Repeat,
+                self.repeat != "off"
+            ),
+            icon_button("heart", "Polub utwór", Message::Like, false)
         ]
-        .spacing(7);
+        .spacing(6)
+        .align_y(Vertical::Center);
         let fraction = if current.duration == 0 {
             0.0
         } else {
@@ -1088,7 +1419,7 @@ impl App {
         .align_x(Horizontal::Center)
         .width(Length::FillPortion(3));
         let volume = column![
-            text("Volume").size(11).color(MUTED),
+            text("Głośność").size(11).color(MUTED),
             slider(0.0..=1.0, self.volume, Message::Volume).step(0.05_f32)
         ]
         .spacing(4)
@@ -1104,6 +1435,18 @@ impl App {
         column![row![side, main].height(FILL), bottom]
             .height(FILL)
             .into()
+    }
+    fn settings_tab_button(&self, label: &str, tab: SettingsTab) -> Element<'_, Message> {
+        let active = self.settings_tab == tab;
+        button(
+            text(label.to_owned())
+                .size(14)
+                .color(if active { self.accent() } else { MUTED }),
+        )
+        .padding([10, 14])
+        .style(move |_, s| button_style(if active { CARD } else { PANEL }, s))
+        .on_press(Message::SettingsTab(tab))
+        .into()
     }
     fn playlist_grid(&self) -> Element<'_, Message> {
         let mut grid = column![].spacing(10);
@@ -1135,6 +1478,60 @@ fn surface(color: Color, radius: f32) -> container::Style {
         border: Border::default().rounded(radius),
         ..Default::default()
     }
+}
+fn hero_surface() -> container::Style {
+    let gradient = iced::gradient::Linear::new(0.35)
+        .add_stop(0.0, Color::from_rgb(0.12, 0.28, 0.27))
+        .add_stop(1.0, Color::from_rgb(0.19, 0.17, 0.31));
+    container::Style {
+        background: Some(Background::Gradient(gradient.into())),
+        border: Border::default().rounded(20),
+        ..Default::default()
+    }
+}
+fn settings_card<'a>(title: &str, content: Element<'a, Message>) -> Element<'a, Message> {
+    container(column![text(title.to_owned()).size(23).color(WHITE), content].spacing(18))
+        .width(FILL)
+        .padding(24)
+        .style(|_| surface(PANEL, 16.0))
+        .into()
+}
+fn equalizer(phase: f32, animated: bool) -> Element<'static, Message> {
+    let mut bars = row![].spacing(3).align_y(Vertical::Center);
+    for index in 0..4 {
+        let height = if animated {
+            7.0 + 5.0 * (phase + index as f32 * 1.4).sin().abs()
+        } else {
+            9.0
+        };
+        bars = bars
+            .push(container(Space::new().width(3).height(height)).style(|_| surface(ACCENT, 2.0)));
+    }
+    bars.into()
+}
+fn icon_button(
+    icon: &str,
+    label: &str,
+    msg: Message,
+    highlighted: bool,
+) -> Element<'static, Message> {
+    let b = button(icons::element(
+        icon,
+        if highlighted { "#10251f" } else { "#dce4f2" },
+        19.0,
+    ))
+    .padding(9)
+    .style(move |_, s| button_style(if highlighted { ACCENT } else { CARD }, s))
+    .on_press(msg);
+    tooltip(
+        b,
+        container(text(label.to_owned()).size(12).color(WHITE))
+            .padding(8)
+            .style(|_| surface(CARD, 8.0)),
+        tooltip::Position::Top,
+    )
+    .gap(5)
+    .into()
 }
 fn button_style(color: Color, status: button::Status) -> button::Style {
     let c = if matches!(status, button::Status::Hovered | button::Status::Pressed) {

@@ -15,11 +15,35 @@ use url::Url;
 
 pub const REDIRECT: &str = "http://127.0.0.1:8898/callback";
 pub const REPOSITORY: &str = "wmatewski/sonvyr";
+pub const CLIENT_ID: &str = "6b5ff9a0dd954d31a14fc75e83de6eb3";
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
-    pub client_id: String,
+    pub compact: bool,
+    pub local_fallback: bool,
+    pub accent: String,
+    pub bitrate: u16,
+    pub normalization: bool,
+    pub gapless: bool,
+    pub check_updates: bool,
+    pub animations: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            local_fallback: true,
+            accent: "mint".into(),
+            bitrate: 320,
+            normalization: false,
+            gapless: true,
+            check_updates: true,
+            animations: true,
+        }
+    }
 }
 
 pub fn data_dir() -> PathBuf {
@@ -35,12 +59,9 @@ pub fn settings() -> Settings {
         .unwrap_or_default()
 }
 
-pub fn save_settings(id: &str) -> Result<(), String> {
+pub fn save_settings(settings: &Settings) -> Result<(), String> {
     std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-    let b = serde_json::to_vec_pretty(&Settings {
-        client_id: id.into(),
-    })
-    .map_err(|e| e.to_string())?;
+    let b = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
     std::fs::write(data_dir().join("settings.json"), b).map_err(|e| e.to_string())
 }
 
@@ -80,28 +101,65 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
         AuthCodePkceSpotify::with_config(Credentials::new(id.trim(), ""), oauth, config);
     let auth_url = client.get_authorize_url(None).map_err(|e| e.to_string())?;
     webbrowser::open(&auth_url).map_err(|e| format!("Cannot open browser: {e}"))?;
-    let result = tokio::time::timeout(Duration::from_secs(180), async {
+    let (result, mut stream) = tokio::time::timeout(Duration::from_secs(180), async {
         loop {
             let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
             let mut buf = [0u8; 8192];
-            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
-                .map_err(|_| "Callback timed out".to_string())?.map_err(|e| e.to_string())?;
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .map_err(|_| "Callback timed out".to_string())?
+                .map_err(|e| e.to_string())?;
             let line = String::from_utf8_lossy(&buf[..n]);
             let path = line.split_whitespace().nth(1).unwrap_or("");
-            let url = Url::parse(&format!("http://127.0.0.1:8898{path}")).map_err(|e| e.to_string())?;
-            if url.path() != "/callback" { continue; }
-            let q: std::collections::HashMap<_,_> = url.query_pairs().into_owned().collect();
-            if q.get("state") != Some(&client.oauth.state) { continue; }
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h2>Sonvyr</h2><p>You can close this window and return to Sonvyr.</p>";
-            let _ = stream.write_all(response.as_bytes()).await;
-            if q.contains_key("error") { return Err("Spotify authorization was declined.".into()); }
-            return q.get("code").cloned().ok_or_else(|| "Missing authorization code".to_string());
+            let url =
+                Url::parse(&format!("http://127.0.0.1:8898{path}")).map_err(|e| e.to_string())?;
+            if url.path() != "/callback" {
+                continue;
+            }
+            let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            if q.get("state") != Some(&client.oauth.state) {
+                continue;
+            }
+            return Ok::<_, String>((
+                q.get("code").cloned().filter(|_| !q.contains_key("error")),
+                stream,
+            ));
         }
-    }).await.map_err(|_| "Login timed out.".to_string())??;
-    client
-        .request_token(&result)
-        .await
-        .map_err(|e| format!("Spotify authorization failed: {e}"))?;
+    })
+    .await
+    .map_err(|_| "Login timed out.".to_string())??;
+    let token_result = match result {
+        Some(code) => client
+            .request_token(&code)
+            .await
+            .map_err(|e| format!("Spotify authorization failed: {e}")),
+        None => Err("Logowanie zostało anulowane w Spotify.".into()),
+    };
+    let (title, description, color) = if token_result.is_ok() {
+        (
+            "Logowanie zakończone",
+            "Twoje konto jest połączone. Możesz zamknąć tę kartę i wrócić do Sonvyr.",
+            "#8cf5cb",
+        )
+    } else {
+        (
+            "Nie udało się zalogować",
+            "Wróć do Sonvyr i spróbuj ponownie.",
+            "#ffacb7",
+        )
+    };
+    let html = format!(
+        r#"<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sonvyr</title><style>
+    *{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at 30% 10%,#244a45,#101321 65%);color:#f2f5fc;font:16px/1.6 system-ui,sans-serif}}main{{max-width:480px;margin:24px;padding:38px;border:1px solid #33434b;border-radius:26px;background:#171e2b;box-shadow:0 24px 80px #080b14aa}}small{{color:#8cf5cb;letter-spacing:.22em;font-weight:700}}h1{{line-height:1.15;font-size:30px;margin:24px 0 12px}}p{{color:#aebbd0}}i{{display:grid;place-items:center;width:48px;height:48px;border-radius:16px;background:{color};color:#10251f;font-style:normal;font-size:25px;margin-top:24px}}button{{border:0;border-radius:12px;padding:12px 20px;background:#8cf5cb;color:#10251f;font-weight:700;cursor:pointer;margin-top:12px}}</style>
+    <main><small>◈ SONVYR</small><i>●</i><h1>{title}</h1><p>{description}</p><button onclick="window.close()">Zamknij kartę</button></main></html>"#
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    token_result?;
     session_store::activate();
     if let Ok(guard) = client.get_token().lock().await {
         if let Some(token) = guard.as_ref() {
@@ -168,6 +226,7 @@ pub async fn api(
         .timeout(Duration::from_secs(25))
         .build()
         .map_err(|e| e.to_string())?;
+    let expects_json = method == reqwest::Method::GET;
     let mut request = http
         .request(method, format!("https://api.spotify.com/v1{path}"))
         .bearer_auth(token);
@@ -194,7 +253,13 @@ pub async fn api(
     if status == reqwest::StatusCode::NO_CONTENT {
         return Ok(Value::Null);
     }
-    response.json().await.map_err(|e| e.to_string())
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    // Player commands can succeed with an empty 200 response.
+    if bytes.is_empty() || !expects_json {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| "Spotify zwróciło nieprawidłową odpowiedź. Spróbuj ponownie.".into())
 }
 
 pub fn duration(ms: u64) -> String {
