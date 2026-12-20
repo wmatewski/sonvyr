@@ -2,7 +2,12 @@ use crate::backend::data_dir;
 use librespot::{
     connect::{ConnectConfig, Spirc},
     core::{authentication::Credentials, cache::Cache, config::SessionConfig, session::Session},
-    playback::{audio_backend, config::{AudioFormat, PlayerConfig}, mixer::{self, MixerConfig}, player::Player},
+    playback::{
+        audio_backend,
+        config::{AudioFormat, PlayerConfig},
+        mixer::{self, MixerConfig},
+        player::Player,
+    },
 };
 use std::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -10,11 +15,15 @@ use tokio::task::JoinHandle;
 static PLAYER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 pub fn stop() {
-    if let Some(task) = PLAYER.lock().unwrap().take() { task.abort(); }
+    if let Some(task) = PLAYER.lock().unwrap().take() {
+        task.abort();
+    }
 }
 
 pub async fn start() -> Result<(), String> {
-    if PLAYER.lock().unwrap().is_some() { return Ok(()); }
+    if PLAYER.lock().unwrap().is_some() {
+        return Ok(());
+    }
     let path = data_dir().join("connect");
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     let cache = Cache::new(Some(&path), Some(&path), None, None).map_err(|e| e.to_string())?;
@@ -24,22 +33,42 @@ pub async fn start() -> Result<(), String> {
         None => {
             let id = config.client_id.clone();
             tokio::task::spawn_blocking(move || {
-                librespot_oauth::OAuthClientBuilder::new(&id, "http://127.0.0.1:8898/login", vec!["streaming"])
-                    .open_in_browser().build().map_err(|e| e.to_string())?
-                    .get_access_token().map(|t| Credentials::with_access_token(t.access_token))
-                    .map_err(|e| e.to_string())
-            }).await.map_err(|e| e.to_string())??
+                librespot_oauth::OAuthClientBuilder::new(
+                    &id,
+                    "http://127.0.0.1:8898/login",
+                    vec!["streaming"],
+                )
+                .open_in_browser()
+                .build()
+                .map_err(|e| e.to_string())?
+                .get_access_token()
+                .map(|t| Credentials::with_access_token(t.access_token))
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??
         }
     };
     let sink = audio_backend::find(None).ok_or("No audio output is available")?;
     let mixer = mixer::find(None).ok_or("No software mixer is available")?(MixerConfig::default())
         .map_err(|e| e.to_string())?;
     let session = Session::new(config, Some(cache));
-    let player = Player::new(PlayerConfig::default(), session.clone(), mixer.get_soft_volume(),
-        move || sink(None, AudioFormat::default()));
-    let connect = ConnectConfig { name: "Sonvyr Desktop".into(), ..Default::default() };
-    let (_, task) = Spirc::new(connect, session, credentials, player, mixer).await.map_err(|e| e.to_string())?;
-    let handle = tokio::spawn(async move { task.await; });
+    let player = Player::new(
+        PlayerConfig::default(),
+        session.clone(),
+        mixer.get_soft_volume(),
+        move || sink(None, AudioFormat::default()),
+    );
+    let connect = ConnectConfig {
+        name: "Sonvyr Desktop".into(),
+        ..Default::default()
+    };
+    let (_, task) = Spirc::new(connect, session, credentials, player, mixer)
+        .await
+        .map_err(|e| e.to_string())?;
+    let handle = tokio::spawn(async move {
+        task.await;
+    });
     *PLAYER.lock().unwrap() = Some(handle);
     Ok(())
 }

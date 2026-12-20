@@ -1,9 +1,15 @@
 use directories::ProjectDirs;
-use rspotify::{AuthCodePkceSpotify, Credentials, OAuth, clients::{BaseClient, OAuthClient}};
+use rspotify::{
+    AuthCodePkceSpotify, Credentials, OAuth,
+    clients::{BaseClient, OAuthClient},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 use url::Url;
 
 pub const REDIRECT: &str = "http://127.0.0.1:8898/callback";
@@ -21,27 +27,44 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn settings() -> Settings {
-    std::fs::read(data_dir().join("settings.json")).ok()
-        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    std::fs::read(data_dir().join("settings.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 pub fn save_settings(id: &str) -> Result<(), String> {
     std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-    let b = serde_json::to_vec_pretty(&Settings { client_id: id.into() }).map_err(|e| e.to_string())?;
+    let b = serde_json::to_vec_pretty(&Settings {
+        client_id: id.into(),
+    })
+    .map_err(|e| e.to_string())?;
     std::fs::write(data_dir().join("settings.json"), b).map_err(|e| e.to_string())
 }
 
 pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
-    if id.trim().is_empty() { return Err("Enter a Spotify Client ID in Settings first.".into()); }
-    let listener = TcpListener::bind("127.0.0.1:8898").await.map_err(|e| format!("Cannot open login callback: {e}"))?;
+    if id.trim().is_empty() {
+        return Err("Enter a Spotify Client ID in Settings first.".into());
+    }
+    let listener = TcpListener::bind("127.0.0.1:8898")
+        .await
+        .map_err(|e| format!("Cannot open login callback: {e}"))?;
     let oauth = OAuth {
         redirect_uri: REDIRECT.into(),
         scopes: [
-            "user-read-private", "user-library-read", "user-library-modify",
-            "playlist-read-private", "playlist-read-collaborative",
-            "user-read-playback-state", "user-modify-playback-state",
-            "user-read-currently-playing", "user-read-recently-played",
-        ].into_iter().map(String::from).collect(),
+            "user-read-private",
+            "user-library-read",
+            "user-library-modify",
+            "playlist-read-private",
+            "playlist-read-collaborative",
+            "user-read-playback-state",
+            "user-modify-playback-state",
+            "user-read-currently-playing",
+            "user-read-recently-played",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
         state: format!("{:032x}", rand::random::<u128>()),
         ..Default::default()
     };
@@ -66,25 +89,63 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
             return q.get("code").cloned().ok_or_else(|| "Missing authorization code".to_string());
         }
     }).await.map_err(|_| "Login timed out.".to_string())??;
-    client.request_token(&result).await.map_err(|e| format!("Spotify authorization failed: {e}"))?;
+    client
+        .request_token(&result)
+        .await
+        .map_err(|e| format!("Spotify authorization failed: {e}"))?;
     Ok(client)
 }
 
-pub async fn api(client: &AuthCodePkceSpotify, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
-    if !path.starts_with('/') || path.starts_with("//") { return Err("Invalid API path".into()); }
-    client.auto_reauth().await.map_err(|e| format!("Session expired: {e}"))?;
-    let token = client.get_token().lock().map_err(|_| "Token lock failed")?
-        .as_ref().map(|t| t.access_token.clone()).ok_or("Please sign in again.")?;
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(25)).build().map_err(|e| e.to_string())?;
-    let mut request = http.request(method, format!("https://api.spotify.com/v1{path}")).bearer_auth(token);
-    if let Some(b) = body { request = request.json(&b); }
+pub async fn api(
+    client: &AuthCodePkceSpotify,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err("Invalid API path".into());
+    }
+    client
+        .auto_reauth()
+        .await
+        .map_err(|e| format!("Session expired: {e}"))?;
+    let token = client
+        .get_token()
+        .lock()
+        .map_err(|_| "Token lock failed")?
+        .as_ref()
+        .map(|t| t.access_token.clone())
+        .ok_or("Please sign in again.")?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut request = http
+        .request(method, format!("https://api.spotify.com/v1{path}"))
+        .bearer_auth(token);
+    if let Some(b) = body {
+        request = request.json(&b);
+    }
     let response = request.send().await.map_err(|e| e.to_string())?;
     let status = response.status();
     if !status.is_success() {
-        let retry = response.headers().get("retry-after").and_then(|x| x.to_str().ok()).unwrap_or("");
-        return Err(format!("Spotify returned {status}{}", if retry.is_empty() { String::new() } else { format!(" (retry in {retry}s)") }));
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .and_then(|x| x.to_str().ok())
+            .unwrap_or("");
+        return Err(format!(
+            "Spotify returned {status}{}",
+            if retry.is_empty() {
+                String::new()
+            } else {
+                format!(" (retry in {retry}s)")
+            }
+        ));
     }
-    if status == reqwest::StatusCode::NO_CONTENT { return Ok(Value::Null); }
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok(Value::Null);
+    }
     response.json().await.map_err(|e| e.to_string())
 }
 
@@ -96,7 +157,8 @@ pub fn duration(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn durations() {
+    #[test]
+    fn durations() {
         assert_eq!(duration(0), "0:00");
         assert_eq!(duration(185999), "3:05");
     }
