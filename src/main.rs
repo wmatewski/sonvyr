@@ -61,6 +61,7 @@ struct Item {
     uri: String,
     id: String,
     art: String,
+    album_uri: String,
     duration: u64,
 }
 
@@ -90,6 +91,7 @@ fn parse_item(v: &Value) -> Item {
         uri: string(v, "uri"),
         id: string(v, "id"),
         art,
+        album_uri: string(&v["album"], "uri"),
         duration: v["duration_ms"].as_u64().unwrap_or(0),
     }
 }
@@ -683,6 +685,8 @@ impl App {
                         "album"
                     };
                     json!({"context_uri":format!("spotify:{kind}:{id}"),"offset":{"uri":i.uri}})
+                } else if i.album_uri.starts_with("spotify:album:") {
+                    json!({"context_uri":i.album_uri,"offset":{"uri":i.uri}})
                 } else {
                     json!({"uris":[i.uri]})
                 };
