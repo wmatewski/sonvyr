@@ -152,6 +152,10 @@ enum Message {
     Compact(bool),
     LocalFallback(bool),
     Accent(String),
+    Bitrate(u16),
+    Normalization(bool),
+    Gapless(bool),
+    CheckUpdates(bool),
     ResetSettings,
     DismissNotice,
     Login,
@@ -231,13 +235,12 @@ fn main() -> iced::Result {
                 backend::restore(backend::CLIENT_ID.into()),
                 Message::Restored,
             );
-            (
-                app,
-                Task::batch([
-                    restore,
-                    Task::perform(updater::check(), Message::UpdateChecked),
-                ]),
-            )
+            let update = if app.preferences.check_updates {
+                Task::perform(updater::check(), Message::UpdateChecked)
+            } else {
+                Task::none()
+            };
+            (app, Task::batch([restore, update]))
         },
         App::update,
         App::view,
@@ -385,6 +388,22 @@ impl App {
             }
             Message::Accent(value) => {
                 self.preferences.accent = value;
+                self.save_preferences()
+            }
+            Message::Bitrate(value) => {
+                self.preferences.bitrate = value;
+                self.save_preferences()
+            }
+            Message::Normalization(value) => {
+                self.preferences.normalization = value;
+                self.save_preferences()
+            }
+            Message::Gapless(value) => {
+                self.preferences.gapless = value;
+                self.save_preferences()
+            }
+            Message::CheckUpdates(value) => {
+                self.preferences.check_updates = value;
                 self.save_preferences()
             }
             Message::ResetSettings => {
@@ -1186,6 +1205,14 @@ impl App {
                         toggler(self.preferences.local_fallback).label("Automatycznie uruchamiaj lokalny odtwarzacz, gdy brak urządzenia")
                             .on_toggle(Message::LocalFallback),
                         text("Przy pierwszym uruchomieniu lokalny odtwarzacz może poprosić o osobną autoryzację Spotify.").color(MUTED),
+                        text("Jakość lokalnego dźwięku").size(17).color(WHITE),
+                        row![action_button("96 kb/s", Message::Bitrate(96)),
+                            action_button("160 kb/s", Message::Bitrate(160)),
+                            action_button("320 kb/s", Message::Bitrate(320))].spacing(8),
+                        text(format!("Wybrano {} kb/s", self.preferences.bitrate)).color(ACCENT),
+                        toggler(self.preferences.normalization).label("Normalizacja głośności").on_toggle(Message::Normalization),
+                        toggler(self.preferences.gapless).label("Odtwarzanie bez przerw").on_toggle(Message::Gapless),
+                        text("Ustawienia dźwięku lokalnego obowiązują po ponownym uruchomieniu Sonvyr.").size(13).color(MUTED),
                         action_button("Urządzenia Spotify Connect", Message::Go(Page::Devices))
                     ].spacing(12).into()),
                     SettingsTab::Appearance => settings_card("Wygląd interfejsu", column![
@@ -1199,8 +1226,9 @@ impl App {
                     ].spacing(12).into()),
                     SettingsTab::Updates => settings_card("Aktualizacje", column![
                         text(format!("Zainstalowana wersja {}", env!("CARGO_PKG_VERSION"))).color(MUTED),
+                        toggler(self.preferences.check_updates).label("Sprawdzaj aktualizacje przy uruchomieniu").on_toggle(Message::CheckUpdates),
                         action_button("Sprawdź aktualizacje", Message::CheckUpdate),
-                        if self.update.is_some() { action_button("Zainstaluj aktualizację", Message::Install) } else { text("Aktualizacje są sprawdzane przy uruchomieniu.").size(13).color(MUTED).into() }
+                        if self.update.is_some() { action_button("Zainstaluj aktualizację", Message::Install) } else { text("Aktualizacje pochodzą z wydań GitHub.").size(13).color(MUTED).into() }
                     ].spacing(12).into()),
                     SettingsTab::About => settings_card("Sonvyr", column![
                         text("Niezależny, otwartoźródłowy klient muzyczny na Windows.").color(MUTED),

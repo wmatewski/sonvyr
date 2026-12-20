@@ -1,10 +1,10 @@
-use crate::backend::data_dir;
+use crate::backend::{data_dir, settings};
 use librespot::{
     connect::{ConnectConfig, Spirc},
     core::{authentication::Credentials, cache::Cache, config::SessionConfig, session::Session},
     playback::{
         audio_backend,
-        config::{AudioFormat, PlayerConfig},
+        config::{AudioFormat, Bitrate, PlayerConfig},
         mixer::{self, MixerConfig},
         player::Player,
     },
@@ -59,8 +59,19 @@ pub async fn start() -> Result<(), String> {
     let mixer = mixer::find(None).ok_or("No software mixer is available")?(MixerConfig::default())
         .map_err(|e| e.to_string())?;
     let session = Session::new(config, Some(cache));
+    let preferences = settings();
+    let player_config = PlayerConfig {
+        bitrate: match preferences.bitrate {
+            96 => Bitrate::Bitrate96,
+            160 => Bitrate::Bitrate160,
+            _ => Bitrate::Bitrate320,
+        },
+        normalisation: preferences.normalization,
+        gapless: preferences.gapless,
+        ..Default::default()
+    };
     let player = Player::new(
-        PlayerConfig::default(),
+        player_config,
         session.clone(),
         mixer.get_soft_volume(),
         move || sink(None, AudioFormat::default()),

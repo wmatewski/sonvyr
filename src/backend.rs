@@ -24,6 +24,10 @@ pub struct Settings {
     pub compact: bool,
     pub local_fallback: bool,
     pub accent: String,
+    pub bitrate: u16,
+    pub normalization: bool,
+    pub gapless: bool,
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -32,6 +36,10 @@ impl Default for Settings {
             compact: false,
             local_fallback: true,
             accent: "mint".into(),
+            bitrate: 320,
+            normalization: false,
+            gapless: true,
+            check_updates: true,
         }
     }
 }
