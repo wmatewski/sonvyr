@@ -112,7 +112,7 @@ pub async fn api(
     let token = client
         .get_token()
         .lock()
-        .map_err(|_| "Token lock failed")?
+        .await
         .as_ref()
         .map(|t| t.access_token.clone())
         .ok_or("Please sign in again.")?;
