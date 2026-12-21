@@ -33,6 +33,8 @@ Sonvyr is unofficial and has no affiliation with Spotify. Spotify and its marks 
 
 Sonvyr includes Inter typography, its own Windows icon, SVG controls, a dark mint theme, active-track highlighting and navigation transitions. Appearance settings offer compact rows, accent colors and reduced motion. Sliders apply playback changes on release. Artwork requests are deduplicated and limited to six concurrent downloads.
 
+Version 0.2.1 adds immediate play/pause feedback, serialized playback toggles and protection against stale Spotify responses. The library stays cached during progress updates, artwork decoding runs in the background, and navigation animates for 180 ms. The playback dock shows the current device and connection state. Click the current track to pause or resume, and use the persistent search field with category filters to find music.
+
 ## Build on Windows
 
 Install the stable Rust toolchain, Visual Studio Build Tools with the C++ desktop workload and Windows SDK, and NSIS 3. Then run

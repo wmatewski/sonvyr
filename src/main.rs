@@ -11,7 +11,7 @@ use iced::{
     Background, Border, Color, Element, Length, Task, Theme,
     alignment::{Horizontal, Vertical},
     widget::{
-        Space, button, column, container, image, row, scrollable, slider, text, text_input,
+        Space, button, column, container, image, lazy, row, scrollable, slider, text, text_input,
         toggler, tooltip,
     },
 };
@@ -157,7 +157,17 @@ struct App {
     transition_started: Option<Instant>,
     transition: f32,
     playback_anchor: Option<(Instant, u64)>,
-    visual_phase: f32,
+    browser_revision: u64,
+    logo: image::Handle,
+    art_pending: std::collections::HashSet<String>,
+    transport: playback::Transport,
+    playback_revision: u64,
+    poll_pending: bool,
+    poll_after: Instant,
+    seek_dragging: bool,
+    volume_dragging: bool,
+    device_name: String,
+    sync_error: bool,
 }
 
 #[derive(Clone)]
@@ -182,6 +192,8 @@ enum Message {
     Response(String, Result<Value, String>),
     Play(Item),
     PlaybackStarted(Result<(), String>),
+    TransportDone(u64, Result<(), String>),
+    PlaybackPolled(u64, Result<Value, String>),
     Toggle,
     Next,
     Previous,
@@ -201,7 +213,7 @@ enum Message {
     LocalReady(Result<(), String>),
     Tick,
     Frame,
-    Art(String, Option<Vec<u8>>),
+    Art(String, Option<(u32, u32, Vec<u8>)>),
     CheckUpdate,
     UpdateChecked(Result<Option<String>, String>),
     Install,
@@ -251,7 +263,17 @@ impl Default for App {
             transition_started: None,
             transition: 1.0,
             playback_anchor: None,
-            visual_phase: 0.0,
+            browser_revision: 0,
+            logo: image::Handle::from_bytes(include_bytes!("../assets/sonvyr.png").as_slice()),
+            art_pending: Default::default(),
+            transport: Default::default(),
+            playback_revision: 0,
+            poll_pending: false,
+            poll_after: Instant::now(),
+            seek_dragging: false,
+            volume_dragging: false,
+            device_name: String::new(),
+            sync_error: false,
         }
     }
 }
@@ -315,16 +337,15 @@ fn main() -> iced::Result {
         )
     })
     .subscription(|app: &App| {
-        let tick = iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick);
+        let tick = if app.client.is_some() {
+            iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick)
+        } else {
+            iced::Subscription::none()
+        };
         let frame = if app.transition_started.is_some() && app.preferences.animations {
             iced::time::every(Duration::from_millis(16)).map(|_| Message::Frame)
-        } else if app.playing {
-            iced::time::every(Duration::from_millis(if app.preferences.animations {
-                33
-            } else {
-                1000
-            }))
-            .map(|_| Message::Frame)
+        } else if app.playing && app.playback_anchor.is_some() {
+            iced::time::every(Duration::from_millis(250)).map(|_| Message::Frame)
         } else {
             iced::Subscription::none()
         };
@@ -388,23 +409,80 @@ impl App {
     fn command(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Task<Message> {
         self.request("command", method, path.into(), body)
     }
-    fn refresh(&self) -> Task<Message> {
+    fn invalidate_playback(&mut self) {
+        self.playback_revision += 1;
+        self.poll_after = Instant::now() + Duration::from_millis(1200);
+    }
+    fn refresh_playback_soon(&self) -> Task<Message> {
+        Task::perform(
+            async { tokio::time::sleep(Duration::from_millis(1250)).await },
+            |_| Message::Tick,
+        )
+    }
+    fn poll_playback(&mut self) -> Task<Message> {
+        if self.poll_pending
+            || self.play_pending
+            || self.transport.pending()
+            || self.seek_dragging
+            || self.volume_dragging
+            || Instant::now() < self.poll_after
+        {
+            return Task::none();
+        }
+        let Some(client) = self.client.clone() else {
+            return Task::none();
+        };
+        self.poll_pending = true;
+        let revision = self.playback_revision;
+        Task::perform(
+            async move { backend::api(&client, reqwest::Method::GET, "/me/player", None).await },
+            move |result| Message::PlaybackPolled(revision, result),
+        )
+    }
+    fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+        self.playback_anchor = playing.then(|| (Instant::now(), self.progress));
+    }
+    fn send_transport(&self, id: u64, playing: bool) -> Task<Message> {
+        let Some(client) = self.client.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                backend::api(
+                    &client,
+                    reqwest::Method::PUT,
+                    if playing {
+                        "/me/player/play"
+                    } else {
+                        "/me/player/pause"
+                    },
+                    None,
+                )
+                .await
+                .map(|_| ())
+            },
+            move |result| Message::TransportDone(id, result),
+        )
+    }
+    fn refresh(&mut self) -> Task<Message> {
         Task::batch([
             self.get("profile", "/me"),
             self.get("saved", "/me/tracks?limit=50"),
             self.get("playlists", "/me/playlists?limit=50"),
             self.get("recent", "/me/player/recently-played?limit=30"),
-            self.get("playback", "/me/player"),
+            self.poll_playback(),
             self.get("devices", "/me/player/devices"),
         ])
     }
-    fn fetch_art(&self, list: &[Item]) -> Task<Message> {
+    fn fetch_art(&mut self, list: &[Item]) -> Task<Message> {
         let mut urls = std::collections::HashSet::new();
         Task::batch(
             list.iter()
                 .filter(|i| {
                     i.art.starts_with("https://")
                         && !self.art.contains_key(&i.art)
+                        && self.art_pending.insert(i.art.clone())
                         && urls.insert(i.art.clone())
                 })
                 .map(|i| {
@@ -443,7 +521,23 @@ impl App {
                                 ) {
                                     return None;
                                 }
-                                Some(b.to_vec())
+                                // Decode and resize away from the UI/render thread.
+                                tokio::task::spawn_blocking(move || {
+                                    let mut reader =
+                                        ::image::ImageReader::new(std::io::Cursor::new(b))
+                                            .with_guessed_format()
+                                            .ok()?;
+                                    let mut limits = ::image::Limits::default();
+                                    limits.max_image_width = Some(4096);
+                                    limits.max_image_height = Some(4096);
+                                    limits.max_alloc = Some(64 * 1024 * 1024);
+                                    reader.limits(limits);
+                                    let decoded =
+                                        reader.decode().ok()?.thumbnail(192, 192).into_rgba8();
+                                    Some((decoded.width(), decoded.height(), decoded.into_raw()))
+                                })
+                                .await
+                                .ok()?
                             }
                             .await;
                             (url, result)
@@ -454,7 +548,59 @@ impl App {
         )
     }
     fn update(&mut self, msg: Message) -> Task<Message> {
+        // Progress and slider updates must not reconstruct the library widget tree.
+        if !matches!(
+            &msg,
+            Message::Frame
+                | Message::Tick
+                | Message::Seek(_)
+                | Message::Volume(_)
+                | Message::PlaybackPolled(..)
+                | Message::TransportDone(..)
+        ) && !matches!(&msg, Message::Response(key, _) if key == "playback")
+        {
+            self.browser_revision = self.browser_revision.wrapping_add(1);
+        }
         match msg {
+            Message::PlaybackPolled(revision, result) => {
+                self.poll_pending = false;
+                if revision != self.playback_revision {
+                    return self.poll_playback();
+                }
+                if self.client.is_none()
+                    || self.transport.pending()
+                    || self.play_pending
+                    || self.seek_dragging
+                    || self.volume_dragging
+                    || Instant::now() < self.poll_after
+                {
+                    return Task::none();
+                }
+                self.transport.desired = None;
+                self.update(Message::Response("playback".into(), result))
+            }
+            Message::TransportDone(id, result) => {
+                if !self.transport.accepts(id) {
+                    return Task::none();
+                }
+                let failed = result.is_err();
+                let next = self.transport.finish(id, !failed);
+                if let Some((id, playing)) = next {
+                    return self.send_transport(id, playing);
+                }
+                if self.client.is_none() {
+                    return Task::none();
+                }
+                if let Err(error) = result {
+                    self.set_playing(self.transport.confirmed.unwrap_or(false));
+                    self.notice = error;
+                    self.browser_revision += 1;
+                    self.poll_after = Instant::now();
+                    return self.poll_playback();
+                }
+                self.poll_after = Instant::now() + Duration::from_millis(1200);
+                self.refresh_playback_soon()
+            }
             Message::Go(page) => {
                 if self.page != page {
                     self.animate_navigation();
@@ -535,10 +681,16 @@ impl App {
                     Ok(()) => String::new(),
                     Err(e) => e,
                 };
+                self.poll_after = if self.notice.is_empty() {
+                    Instant::now() + Duration::from_millis(1200)
+                } else {
+                    Instant::now()
+                };
                 if self.notice.is_empty() {
-                    return self.get("playback", "/me/player");
+                    self.refresh_playback_soon()
+                } else {
+                    self.poll_playback()
                 }
-                Task::none()
             }
             Message::Login => {
                 if self.busy {
@@ -575,6 +727,10 @@ impl App {
                 local_player::stop();
                 session_store::clear();
                 self.client = None;
+                self.invalidate_playback();
+                self.transport.reset();
+                self.playback_anchor = None;
+                self.device_name.clear();
                 self.current = None;
                 self.playing = false;
                 self.saved.clear();
@@ -615,6 +771,10 @@ impl App {
                     Err(e) => {
                         if key != "playback" {
                             self.notice = e;
+                        } else {
+                            self.sync_error = true;
+                            self.playback_anchor = None;
+                            self.poll_after = Instant::now() + Duration::from_secs(10);
                         }
                         return Task::none();
                     }
@@ -650,6 +810,8 @@ impl App {
                     }
                     "recent" => {
                         self.recent = items(&v);
+                        let mut seen = std::collections::HashSet::new();
+                        self.recent.retain(|i| seen.insert(i.uri.clone()));
                         art_list = self.recent.clone();
                     }
                     "search" => {
@@ -708,6 +870,9 @@ impl App {
                         }
                     }
                     "playback" => {
+                        self.sync_error = false;
+                        let old_uri = self.current.as_ref().map(|i| i.uri.clone());
+                        let old_playing = self.playing;
                         self.playing = v["is_playing"].as_bool().unwrap_or(false);
                         self.progress = v["progress_ms"].as_u64().unwrap_or(0);
                         self.playback_anchor = if self.playing {
@@ -717,6 +882,10 @@ impl App {
                         };
                         self.shuffle = v["shuffle_state"].as_bool().unwrap_or(false);
                         self.repeat = string(&v, "repeat_state");
+                        if self.repeat.is_empty() {
+                            self.repeat = "off".into();
+                        }
+                        self.device_name = string(&v["device"], "name");
                         if let Some(vol) = v["device"]["volume_percent"].as_f64() {
                             self.volume = vol as f32 / 100.0;
                         }
@@ -728,14 +897,22 @@ impl App {
                         if let Some(i) = &self.current {
                             art_list.push(i.clone());
                         }
+                        if old_uri != self.current.as_ref().map(|i| i.uri.clone())
+                            || old_playing != self.playing
+                        {
+                            self.browser_revision += 1;
+                        }
                     }
-                    "command" => return self.get("playback", "/me/player"),
+                    "command" => {
+                        self.invalidate_playback();
+                        return self.refresh_playback_soon();
+                    }
                     _ => {}
                 }
                 self.fetch_art(&art_list)
             }
             Message::Play(i) => {
-                if self.play_pending {
+                if self.play_pending || self.transport.pending() {
                     return Task::none();
                 }
                 let Some(client) = self.client.clone() else {
@@ -744,6 +921,12 @@ impl App {
                     self.notice = "Zaloguj się, aby odtwarzać muzykę.".into();
                     return Task::none();
                 };
+                self.invalidate_playback();
+                if i.uri.starts_with("spotify:track:") {
+                    self.current = Some(i.clone());
+                    self.progress = 0;
+                    self.set_playing(true);
+                }
                 let body = if i.uri.starts_with("spotify:playlist:")
                     || i.uri.starts_with("spotify:album:")
                 {
@@ -761,27 +944,50 @@ impl App {
                     json!({"uris":[i.uri]})
                 };
                 self.play_pending = true;
-                self.notice =
-                    "Uruchamianie odtwarzania… Jeśli potrzeba, zaloguj odtwarzacz w przeglądarce."
-                        .into();
+                self.notice.clear();
                 let fallback = self.preferences.local_fallback;
                 Task::perform(
                     playback::start(client, body, fallback),
                     Message::PlaybackStarted,
                 )
             }
-            Message::Toggle => self.command(
-                reqwest::Method::PUT,
-                if self.playing {
-                    "/me/player/pause"
+            Message::Toggle => {
+                if self.client.is_none() || self.play_pending {
+                    return Task::none();
+                }
+                if self.current.is_none() && !self.playing {
+                    if let Some(track) = self.recent.first().cloned() {
+                        return self.update(Message::Play(track));
+                    }
+                    return self.update(Message::Go(Page::Devices));
+                }
+                self.invalidate_playback();
+                let command = self.transport.toggle(self.playing);
+                self.set_playing(!self.playing);
+                if let Some((id, playing)) = command {
+                    self.send_transport(id, playing)
                 } else {
-                    "/me/player/play"
-                },
-                None,
-            ),
-            Message::Next => self.command(reqwest::Method::POST, "/me/player/next", None),
-            Message::Previous => self.command(reqwest::Method::POST, "/me/player/previous", None),
+                    Task::none()
+                }
+            }
+            Message::Next | Message::Previous => {
+                if self.play_pending || self.transport.pending() {
+                    return Task::none();
+                }
+                self.invalidate_playback();
+                self.command(
+                    reqwest::Method::POST,
+                    if matches!(msg, Message::Next) {
+                        "/me/player/next"
+                    } else {
+                        "/me/player/previous"
+                    },
+                    None,
+                )
+            }
             Message::Seek(p) => {
+                self.seek_dragging = true;
+                self.invalidate_playback();
                 let ms = (self.current.as_ref().map_or(0, |i| i.duration) as f32
                     * p.clamp(0.0, 1.0)) as u64;
                 self.progress = ms;
@@ -793,22 +999,32 @@ impl App {
                 Task::none()
             }
             Message::Volume(p) => {
+                self.volume_dragging = true;
+                self.invalidate_playback();
                 self.volume = p;
                 Task::none()
             }
-            Message::CommitSeek => self.command(
-                reqwest::Method::PUT,
-                &format!("/me/player/seek?position_ms={}", self.progress),
-                None,
-            ),
-            Message::CommitVolume => self.command(
-                reqwest::Method::PUT,
-                &format!(
-                    "/me/player/volume?volume_percent={}",
-                    (self.volume * 100.0).round() as u32
-                ),
-                None,
-            ),
+            Message::CommitSeek => {
+                self.seek_dragging = false;
+                self.invalidate_playback();
+                self.command(
+                    reqwest::Method::PUT,
+                    &format!("/me/player/seek?position_ms={}", self.progress),
+                    None,
+                )
+            }
+            Message::CommitVolume => {
+                self.volume_dragging = false;
+                self.invalidate_playback();
+                self.command(
+                    reqwest::Method::PUT,
+                    &format!(
+                        "/me/player/volume?volume_percent={}",
+                        (self.volume * 100.0).round() as u32
+                    ),
+                    None,
+                )
+            }
             Message::Shuffle => self.command(
                 reqwest::Method::PUT,
                 &format!("/me/player/shuffle?state={}", !self.shuffle),
@@ -937,32 +1153,28 @@ impl App {
                 };
                 self.get("devices", "/me/player/devices")
             }
-            Message::Tick => {
-                if self.client.is_some() {
-                    self.get("playback", "/me/player")
-                } else {
-                    Task::none()
-                }
-            }
+            Message::Tick => self.poll_playback(),
             Message::Frame => {
                 let now = Instant::now();
                 if let Some(start) = self.transition_started {
-                    let t = (now.duration_since(start).as_secs_f32() / 0.24).clamp(0.0, 1.0);
+                    let t = (now.duration_since(start).as_secs_f32() / 0.18).clamp(0.0, 1.0);
                     self.transition = 1.0 - (1.0 - t).powi(3);
+                    self.browser_revision += 1;
                     if t >= 1.0 {
                         self.transition_started = None;
                     }
                 }
-                if let Some((anchor, position)) = self.playback_anchor {
+                if let Some((anchor, position)) =
+                    self.playback_anchor.filter(|_| !self.seek_dragging)
+                {
                     self.progress = position
                         .saturating_add(now.duration_since(anchor).as_millis() as u64)
                         .min(self.current.as_ref().map_or(0, |i| i.duration));
-                    self.visual_phase =
-                        (now.duration_since(anchor).as_secs_f32() * 5.0) % std::f32::consts::TAU;
                 }
                 Task::none()
             }
-            Message::Art(url, Some(bytes)) => {
+            Message::Art(url, Some((width, height, pixels))) => {
+                self.art_pending.remove(&url);
                 if self.art.len() >= 256
                     && let Some(old) = self
                         .art
@@ -972,10 +1184,14 @@ impl App {
                 {
                     self.art.remove(&old);
                 }
-                self.art.insert(url, image::Handle::from_bytes(bytes));
+                self.art
+                    .insert(url, image::Handle::from_rgba(width, height, pixels));
                 Task::none()
             }
-            Message::Art(_, None) => Task::none(),
+            Message::Art(url, None) => {
+                self.art_pending.remove(&url);
+                Task::none()
+            }
             Message::CheckUpdate => Task::perform(updater::check(), Message::UpdateChecked),
             Message::UpdateChecked(r) => {
                 match r {
@@ -1007,12 +1223,13 @@ impl App {
         }
     }
 
-    fn art<'a>(&'a self, i: &Item, size: f32) -> Element<'a, Message> {
+    fn art(&self, i: &Item, size: f32) -> Element<'static, Message> {
         if let Some(h) = self.art.get(&i.art) {
             image(h.clone())
                 .width(size)
                 .height(size)
                 .content_fit(iced::ContentFit::Cover)
+                .border_radius(8)
                 .into()
         } else {
             container(icons::element("music", "#a5f2c8", size * 0.38))
@@ -1024,7 +1241,7 @@ impl App {
                 .into()
         }
     }
-    fn nav(&self, icon: &str, label: &str, page: Page) -> Element<'_, Message> {
+    fn nav(&self, icon: &str, label: &str, page: Page) -> Element<'static, Message> {
         let active = self.page == page;
         button(
             row![
@@ -1042,7 +1259,7 @@ impl App {
         .on_press(Message::Go(page))
         .into()
     }
-    fn track_row<'a>(&'a self, i: &Item, n: usize) -> Element<'a, Message> {
+    fn track_row(&self, i: &Item, n: usize) -> Element<'static, Message> {
         let destination = if i.uri.starts_with("spotify:album:") {
             Some(Page::Album(i.id.clone(), i.name.clone()))
         } else if i.uri.starts_with("spotify:artist:") {
@@ -1077,7 +1294,12 @@ impl App {
             .as_ref()
             .is_some_and(|track| track.uri == i.uri);
         let line = row![
-            container(text(format!("{:02}", n + 1)).size(12).color(MUTED)).width(26),
+            container(if active {
+                icons::element(if self.playing { "pause" } else { "play" }, "#a5f2c8", 15.0)
+            } else {
+                text(format!("{:02}", n + 1)).size(12).color(MUTED).into()
+            })
+            .width(26),
             self.art(i, 46.0),
             column![
                 text(i.name.clone())
@@ -1094,8 +1316,12 @@ impl App {
         let play = button(line)
             .width(FILL)
             .padding([if self.preferences.compact { 5 } else { 9 }, 10])
-            .style(move |_, s| button_style(if active { CARD } else { PANEL }, s))
-            .on_press(Message::Play(i.clone()));
+            .style(move |_, s| button_style(if active { CARD } else { Color::TRANSPARENT }, s))
+            .on_press(if active {
+                Message::Toggle
+            } else {
+                Message::Play(i.clone())
+            });
         container(
             row![
                 play,
@@ -1118,14 +1344,10 @@ impl App {
         .width(FILL)
         .into()
     }
-    fn view(&self) -> Element<'_, Message> {
+    fn browser(&self) -> Element<'static, Message> {
         let mut sidebar = column![
             row![
-                image(image::Handle::from_bytes(
-                    include_bytes!("../assets/sonvyr.png").as_slice()
-                ))
-                .width(42)
-                .height(42),
+                image(self.logo.clone()).width(42).height(42),
                 text("Sonvyr").size(26).color(WHITE)
             ]
             .spacing(11)
@@ -1135,14 +1357,12 @@ impl App {
             self.nav("search", "Szukaj", Page::Search),
             self.nav("library", "Biblioteka", Page::Library),
             Space::new().height(9),
-            text("ODTWARZANIE").size(10).color(MUTED),
             self.nav("devices", "Urządzenia", Page::Devices),
             self.nav("queue", "Kolejka", Page::Queue),
             Space::new().height(9),
-            text("PREFERENCJE").size(10).color(MUTED),
             self.nav("settings", "Ustawienia", Page::Settings),
             Space::new().height(12),
-            text("TWOJE PLAYLISTY").size(10).color(MUTED),
+            text("Twoje playlisty").size(12).color(MUTED),
         ]
         .spacing(5);
         let mut playlists = column![].spacing(3);
@@ -1159,10 +1379,10 @@ impl App {
         sidebar = sidebar.push(scrollable(playlists).height(FILL));
         let side = container(sidebar)
             .padding(18)
-            .width(232)
+            .width(216)
             .height(FILL)
             .style(|_| surface(SIDE, 0.0));
-        let mut content = column![].spacing(18);
+        let mut content = column![].spacing(10);
         if self.update.is_some() {
             content = content.push(
                 row![
@@ -1197,22 +1417,30 @@ impl App {
                 } else {
                     format!("Witaj, {}", self.user)
                 };
-                let hero = row![
-                    column![
-                        text(greeting).size(38).color(WHITE),
-                        text("Odkrywaj muzykę i słuchaj na swoim urządzeniu.")
-                            .size(15)
-                            .color(MUTED)
-                    ]
-                    .spacing(9)
-                    .width(FILL),
-                    self.art(self.recent.first().unwrap_or(&Item::default()), 108.0)
+                let mut welcome = column![
+                    text(greeting).size(34).font(heading_font()).color(WHITE),
+                    text("Wybierz muzykę. Reszta może poczekać.")
+                        .size(15)
+                        .color(MUTED)
                 ]
-                .spacing(18)
+                .spacing(12)
+                .width(FILL);
+                if let Some(track) = self.recent.first() {
+                    welcome = welcome.push(setup_button(
+                        "Włącz ostatni utwór",
+                        Message::Play(track.clone()),
+                        !self.play_pending,
+                    ));
+                }
+                let hero = row![
+                    welcome,
+                    self.art(self.recent.first().unwrap_or(&Item::default()), 128.0)
+                ]
+                .spacing(24)
                 .align_y(Vertical::Center);
                 content = content.push(
                     container(hero)
-                        .padding(32)
+                        .padding(28)
                         .width(FILL)
                         .style(|_| hero_surface()),
                 );
@@ -1232,42 +1460,40 @@ impl App {
                             Message::Login,
                         ));
                 } else {
-                    content = content.push(text("Ostatnio słuchane").size(24).color(WHITE));
+                    content = content.push(section_title("Ostatnio słuchane"));
                     for (n, i) in self.recent.iter().take(6).enumerate() {
                         content = content.push(self.track_row(i, n));
                     }
-                    content = content.push(text("Twoje playlisty").size(24).color(WHITE));
+                    content = content.push(section_title("Twoje playlisty"));
                     content = content.push(self.playlist_grid());
                 }
             }
             Page::Search => {
-                content = content
-                    .push(text("Szukaj muzyki").size(34).color(WHITE))
-                    .push(
-                        row![
-                            text_input("Artyści, utwory, albumy…", &self.query)
-                                .on_input(Message::Query)
-                                .style(input_style)
-                                .on_submit(Message::Search)
-                                .padding(12),
-                            action_button("Szukaj", Message::Search)
-                        ]
-                        .spacing(10),
-                    );
                 content = content.push(
-                    row![
-                        action_button("Utwory", Message::SearchKind("track".into())),
-                        action_button("Albumy", Message::SearchKind("album".into())),
-                        action_button("Artyści", Message::SearchKind("artist".into())),
-                        action_button("Playlisty", Message::SearchKind("playlist".into()))
-                    ]
-                    .spacing(8),
+                    text("Szukaj muzyki")
+                        .size(34)
+                        .font(heading_font())
+                        .color(WHITE),
                 );
+                let mut filters = row![].spacing(8);
+                for (kind, label) in [
+                    ("track", "Utwory"),
+                    ("album", "Albumy"),
+                    ("artist", "Artyści"),
+                    ("playlist", "Playlisty"),
+                ] {
+                    filters = filters.push(choice_button(
+                        label,
+                        Message::SearchKind(kind.into()),
+                        self.search_kind == kind,
+                    ));
+                }
+                content = content.push(filters);
                 if self.results.is_empty() {
                     content = content.push(empty_state(
                         "search",
                         "Znajdź coś dla siebie",
-                        "Wpisz tytuł, wykonawcę lub album i wybierz Szukaj.",
+                        "Wpisz tytuł, wykonawcę lub album w wyszukiwarce u góry i naciśnij Enter.",
                     ));
                 }
                 for (n, i) in self.results.iter().enumerate() {
@@ -1289,7 +1515,7 @@ impl App {
                         .spacing(8),
                     )
                     .push(self.playlist_grid())
-                    .push(text("Polubione utwory").size(24).color(WHITE));
+                    .push(section_title("Polubione utwory"));
                 for (n, i) in self.saved.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
                 }
@@ -1481,16 +1707,24 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center)
-                .width(Length::Fixed(340.0)),
+                .width(Length::FillPortion(3)),
+                setup_button(
+                    "Szukaj",
+                    Message::Search,
+                    self.client.is_some() && !self.query.trim().is_empty()
+                ),
                 Space::new().width(FILL),
                 button(
                     row![
                         icons::element("settings", "#a1abc1", 18.0),
-                        text(if self.user.is_empty() {
-                            "Konto"
-                        } else {
-                            &self.user
-                        })
+                        text(
+                            if self.user.is_empty() {
+                                "Konto"
+                            } else {
+                                &self.user
+                            }
+                            .to_owned()
+                        )
                         .size(14)
                         .color(WHITE)
                     ]
@@ -1509,7 +1743,7 @@ impl App {
         .style(|_| surface(SIDE, 0.0));
         let body = container(
             scrollable(container(content).padding(iced::Padding {
-                top: 24.0 + 14.0 * (1.0 - self.transition),
+                top: 24.0 + 6.0 * (1.0 - self.transition),
                 right: 28.0,
                 bottom: 24.0,
                 left: 28.0,
@@ -1520,6 +1754,10 @@ impl App {
         .height(FILL)
         .style(|_| surface(BG, 0.0));
         let main = column![header, body].width(FILL).height(FILL);
+        row![side, main].height(FILL).into()
+    }
+    fn view(&self) -> Element<'_, Message> {
+        let browser = lazy(self.browser_revision, |_| self.browser());
         let current = self.current.clone().unwrap_or_default();
         let info = row![
             self.art(&current, 64.0),
@@ -1534,11 +1772,6 @@ impl App {
                 text(current.subtitle.clone()).size(12).color(MUTED)
             ]
             .spacing(3),
-            if self.playing {
-                equalizer(self.visual_phase, self.preferences.animations)
-            } else {
-                row![].into()
-            }
         ]
         .spacing(10)
         .align_y(Vertical::Center)
@@ -1548,7 +1781,11 @@ impl App {
             icon_button("previous", "Poprzedni", Message::Previous, false),
             icon_button(
                 if self.playing { "pause" } else { "play" },
-                "Odtwórz / pauza",
+                if self.playing {
+                    "Wstrzymaj"
+                } else {
+                    "Odtwórz"
+                },
                 Message::Toggle,
                 true
             ),
@@ -1578,7 +1815,8 @@ impl App {
                 text(backend::duration(self.progress)).size(11).color(MUTED),
                 slider(0.0..=1.0, fraction, Message::Seek)
                     .step(0.001_f32)
-                    .on_release(Message::CommitSeek),
+                    .on_release(Message::CommitSeek)
+                    .style(slider_style),
                 text(backend::duration(current.duration))
                     .size(11)
                     .color(MUTED)
@@ -1600,22 +1838,50 @@ impl App {
             slider(0.0..=1.0, self.volume, Message::Volume)
                 .step(0.01_f32)
                 .on_release(Message::CommitVolume)
+                .style(slider_style)
         ]
         .spacing(4)
         .width(Length::FillPortion(1));
+        let output = column![
+            button(
+                row![
+                    icons::element("devices", "#a5f2c8", 15.0),
+                    text(
+                        if self.sync_error {
+                            "Brak połączenia"
+                        } else if self.play_pending || self.transport.pending() {
+                            "Łączenie…"
+                        } else if self.device_name.is_empty() {
+                            "Wybierz urządzenie"
+                        } else {
+                            &self.device_name
+                        }
+                        .to_owned()
+                    )
+                    .size(11)
+                    .color(MUTED)
+                ]
+                .spacing(7)
+                .align_y(Vertical::Center)
+            )
+            .padding([3, 0])
+            .style(|_, s| button_style(Color::TRANSPARENT, s))
+            .on_press(Message::Go(Page::Devices)),
+            volume,
+        ]
+        .spacing(8)
+        .width(Length::FillPortion(1));
         let bottom = container(
-            row![info, timeline, volume]
+            row![info, timeline, output]
                 .spacing(20)
                 .align_y(Vertical::Center),
         )
         .padding([16, 24])
         .width(FILL)
         .style(|_| surface(SIDE, 0.0));
-        column![row![side, main].height(FILL), bottom]
-            .height(FILL)
-            .into()
+        column![browser, bottom].height(FILL).into()
     }
-    fn settings_tab_button(&self, label: &str, tab: SettingsTab) -> Element<'_, Message> {
+    fn settings_tab_button(&self, label: &str, tab: SettingsTab) -> Element<'static, Message> {
         let active = self.settings_tab == tab;
         button(
             text(label.to_owned())
@@ -1623,11 +1889,11 @@ impl App {
                 .color(if active { self.accent() } else { MUTED }),
         )
         .padding([10, 14])
-        .style(move |_, s| button_style(if active { CARD } else { PANEL }, s))
+        .style(move |_, s| button_style(if active { CARD } else { Color::TRANSPARENT }, s))
         .on_press(Message::SettingsTab(tab))
         .into()
     }
-    fn playlist_grid(&self) -> Element<'_, Message> {
+    fn playlist_grid(&self) -> Element<'static, Message> {
         let mut grid = column![].spacing(10);
         for chunk in self.playlists.chunks(3) {
             let mut line = row![].spacing(10);
@@ -1677,6 +1943,55 @@ fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
     style.placeholder = MUTED;
     style
 }
+fn heading_font() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Semibold,
+        ..iced::Font::with_name("Inter Variable")
+    }
+}
+fn section_title(label: &str) -> Element<'static, Message> {
+    container(
+        text(label.to_owned())
+            .size(22)
+            .font(heading_font())
+            .color(WHITE),
+    )
+    .padding(iced::Padding {
+        top: 18.0,
+        bottom: 6.0,
+        ..Default::default()
+    })
+    .into()
+}
+fn choice_button(label: &str, message: Message, selected: bool) -> Element<'static, Message> {
+    button(
+        text(label.to_owned())
+            .size(14)
+            .color(if selected { BG } else { WHITE }),
+    )
+    .padding([9, 18])
+    .style(move |_, status| {
+        let mut style = button_style(if selected { ACCENT } else { PANEL }, status);
+        style.border.radius = 24.0.into();
+        style
+    })
+    .on_press(message)
+    .into()
+}
+fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
+    let accent = theme.palette().primary;
+    let mut style = slider::default(theme, status).with_circular_handle(
+        if matches!(status, slider::Status::Active) {
+            4.0
+        } else {
+            6.0
+        },
+    );
+    style.rail.backgrounds = (accent.into(), CARD.into());
+    style.rail.width = 3.0;
+    style.handle.background = accent.into();
+    style
+}
 fn surface(color: Color, radius: f32) -> container::Style {
     container::Style {
         background: Some(Background::Color(color)),
@@ -1701,19 +2016,6 @@ fn settings_card<'a>(title: &str, content: Element<'a, Message>) -> Element<'a, 
         .style(|_| surface(PANEL, 16.0))
         .into()
 }
-fn equalizer(phase: f32, animated: bool) -> Element<'static, Message> {
-    let mut bars = row![].spacing(3).align_y(Vertical::Center);
-    for index in 0..4 {
-        let height = if animated {
-            7.0 + 5.0 * (phase + index as f32 * 1.4).sin().abs()
-        } else {
-            9.0
-        };
-        bars = bars
-            .push(container(Space::new().width(3).height(height)).style(|_| surface(ACCENT, 2.0)));
-    }
-    bars.into()
-}
 fn icon_button(
     icon: &str,
     label: &str,
@@ -1723,12 +2025,27 @@ fn icon_button(
     let transport = matches!(icon, "play" | "pause");
     let b = button(icons::element(
         icon,
-        if highlighted { "#10251f" } else { "#dce4f2" },
+        if highlighted && transport {
+            "#10251f"
+        } else if highlighted {
+            "#a5f2c8"
+        } else {
+            "#dce4f2"
+        },
         if transport { 22.0 } else { 18.0 },
     ))
     .padding(if transport { 13 } else { 10 })
     .style(move |_, s| {
-        let mut style = button_style(if highlighted { ACCENT } else { CARD }, s);
+        let mut style = button_style(
+            if highlighted && transport {
+                ACCENT
+            } else if highlighted {
+                PANEL
+            } else {
+                Color::TRANSPARENT
+            },
+            s,
+        );
         if transport {
             style.border.radius = 32.0.into();
         }
@@ -1746,7 +2063,14 @@ fn icon_button(
     .into()
 }
 fn button_style(color: Color, status: button::Status) -> button::Style {
-    let c = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+    let c = if matches!(status, button::Status::Pressed) {
+        Color::from_rgba(
+            (color.r + 0.035).min(1.0),
+            (color.g + 0.035).min(1.0),
+            (color.b + 0.035).min(1.0),
+            1.0,
+        )
+    } else if matches!(status, button::Status::Hovered) {
         Color::from_rgb(
             (color.r + 0.07).min(1.0),
             (color.g + 0.07).min(1.0),
@@ -1770,10 +2094,10 @@ fn button_style(color: Color, status: button::Status) -> button::Style {
         ..Default::default()
     }
 }
-fn action_button(label: &str, msg: Message) -> Element<'_, Message> {
+fn action_button(label: &str, msg: Message) -> Element<'static, Message> {
     setup_button(label, msg, true)
 }
-fn setup_button(label: &str, msg: Message, enabled: bool) -> Element<'_, Message> {
+fn setup_button(label: &str, msg: Message, enabled: bool) -> Element<'static, Message> {
     let (icon, primary) = match &msg {
         Message::Login => ("user", true),
         Message::SoloistInstall | Message::Install => ("download", true),
@@ -1781,6 +2105,7 @@ fn setup_button(label: &str, msg: Message, enabled: bool) -> Element<'_, Message
         Message::Local => ("play", true),
         Message::LocalStop => ("pause", false),
         Message::Search => ("search", true),
+        Message::Play(_) => ("play", true),
         Message::CreatePlaylist => ("plus", true),
         Message::Go(Page::Devices) => ("devices", false),
         _ => ("arrow", false),
@@ -1805,7 +2130,7 @@ fn setup_button(label: &str, msg: Message, enabled: bool) -> Element<'_, Message
                 },
                 17.0
             ),
-            text(label).size(14).color(foreground)
+            text(label.to_owned()).size(14).color(foreground)
         ]
         .spacing(9)
         .align_y(Vertical::Center),
@@ -1826,5 +2151,127 @@ fn setup_button(label: &str, msg: Message, enabled: bool) -> Element<'_, Message
 impl Drop for App {
     fn drop(&mut self) {
         local_player::stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected() -> App {
+        let mut app = App::default();
+        app.client = Some(AuthCodePkceSpotify::default());
+        app.preferences = backend::Settings::default();
+        app.current = Some(Item {
+            uri: "spotify:track:one".into(),
+            duration: 180_000,
+            ..Default::default()
+        });
+        app.playing = true;
+        app.progress = 10_000;
+        app.playback_anchor = Some((Instant::now(), 10_000));
+        app
+    }
+
+    fn snapshot(playing: bool) -> Value {
+        json!({"is_playing":playing,"progress_ms":12_000,
+            "item":{"uri":"spotify:track:one","duration_ms":180_000,"name":"One"},
+            "repeat_state":"off","device":{"name":"Sonvyr Desktop","volume_percent":50}})
+    }
+
+    #[test]
+    fn pause_and_resume_change_ui_before_network_completion() {
+        let mut app = connected();
+        let _ = app.update(Message::Toggle);
+        assert!(!app.playing);
+        assert!(app.playback_anchor.is_none());
+        let _ = app.update(Message::Toggle);
+        assert!(app.playing);
+        assert!(app.playback_anchor.is_some());
+        let _ = app.update(Message::TransportDone(1, Ok(())));
+        assert!(app.playing);
+        assert!(app.transport.pending());
+        let _ = app.update(Message::TransportDone(2, Ok(())));
+        assert!(!app.transport.pending());
+    }
+
+    #[test]
+    fn poll_started_before_pause_cannot_restore_playing_state() {
+        let mut app = connected();
+        let revision = app.playback_revision;
+        let _ = app.update(Message::Toggle);
+        let _ = app.update(Message::PlaybackPolled(revision, Ok(snapshot(true))));
+        assert!(!app.playing);
+        assert_eq!(app.progress, 10_000);
+    }
+
+    #[test]
+    fn failed_pause_restores_ui_and_exposes_error() {
+        let mut app = connected();
+        let _ = app.update(Message::Toggle);
+        let _ = app.update(Message::TransportDone(1, Err("Offline".into())));
+        assert!(app.playing);
+        assert_eq!(app.notice, "Offline");
+        assert!(!app.transport.pending());
+    }
+
+    #[test]
+    fn failed_rapid_toggles_restore_last_confirmed_state() {
+        let mut app = connected();
+        let _ = app.update(Message::Toggle);
+        let _ = app.update(Message::Toggle);
+        let _ = app.update(Message::TransportDone(1, Err("Offline".into())));
+        let _ = app.update(Message::TransportDone(2, Err("Offline".into())));
+        assert!(app.playing);
+        assert!(!app.transport.pending());
+    }
+
+    #[test]
+    fn external_pause_stops_progress_and_empty_playback_clears_track() {
+        let mut app = connected();
+        let _ = app.update(Message::PlaybackPolled(0, Ok(snapshot(false))));
+        assert!(!app.playing);
+        assert!(app.playback_anchor.is_none());
+        let _ = app.update(Message::PlaybackPolled(0, Ok(Value::Null)));
+        assert!(app.current.is_none());
+        assert_eq!(app.repeat, "off");
+    }
+
+    #[test]
+    fn dragging_seek_is_not_overwritten_by_frames_or_polling() {
+        let mut app = connected();
+        let _ = app.update(Message::Seek(0.5));
+        let position = app.progress;
+        let _ = app.update(Message::Frame);
+        let _ = app.update(Message::PlaybackPolled(
+            app.playback_revision,
+            Ok(snapshot(true)),
+        ));
+        assert_eq!(app.progress, position);
+        let _ = app.update(Message::CommitSeek);
+        assert!(!app.seek_dragging);
+    }
+
+    #[test]
+    fn progress_and_identical_polls_do_not_rebuild_library() {
+        let mut app = connected();
+        let before = app.browser_revision;
+        for _ in 0..120 {
+            let _ = app.update(Message::Frame);
+        }
+        let _ = app.update(Message::PlaybackPolled(0, Ok(snapshot(true))));
+        assert_eq!(app.browser_revision, before);
+        let _ = app.update(Message::PlaybackPolled(0, Ok(snapshot(false))));
+        assert!(app.browser_revision > before);
+    }
+
+    #[test]
+    fn stale_transport_completion_after_reset_cannot_change_ui() {
+        let mut app = connected();
+        let _ = app.update(Message::Toggle);
+        app.transport.reset();
+        let _ = app.update(Message::TransportDone(1, Err("Old session".into())));
+        assert!(!app.playing);
+        assert!(app.notice.is_empty());
     }
 }
