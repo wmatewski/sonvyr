@@ -1,13 +1,13 @@
 # Sonvyr
 
-Sonvyr is an independent, open-source Windows music desk built with Rust, Iced, rspotify and librespot. It uses a native desktop window and has no Electron runtime.
+Sonvyr is an independent, open-source Windows music desk built with Rust, Iced, rspotify and Spotify Soloist. It uses a native desktop window and has no Electron runtime.
 
 ## Features
 
 - Browse saved tracks, playlists and recently played music.
 - Search tracks, albums, artists and playlists, browse releases, and create or add tracks to playlists.
 - Manage the active queue and control playback, volume, shuffle and repeat.
-- Select Spotify Connect devices and optionally start the local librespot player.
+- Select Spotify Connect devices and optionally start the local Soloist player.
 - Install per user with a Windows installer, Start menu shortcuts and an entry in Installed apps.
 - Check GitHub Releases on startup and install verified updates from Settings.
 
@@ -17,13 +17,21 @@ Choose **Zaloguj się przez Spotify** on the home screen. The browser handles au
 
 Maintainers can change `CLIENT_ID` in `src/backend.rs`. The Spotify application must register `http://127.0.0.1:8898/callback` as a redirect URI. Development Mode accounts must be authorized in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
 
-Click any track row to play it. When no Connect device is active, Sonvyr can start its local player and prompt for its separate librespot authorization. This behavior, list density and accent colors are configurable in Settings.
+The Windows installer offers a Soloist component that downloads it directly from Spotify. If the download fails, retry from Settings. The installer opens the Soloist setup screen when you launch Sonvyr from its finish page. Open **Settings → Playback** to install Soloist directly from Spotify, open the API key dashboard and paste your own key into the masked input. Generating a key requires Premium. Sonvyr sends the key to `soloist setup-api-key` through stdin and clears the input. The key is never included in command arguments or settings.json. Soloist stores its own key and session under Sonvyr's local data directory in `soloist/data`. Keep this directory private.
 
-The Web API session is encrypted with Windows DPAPI for the current user and restored on startup. Signing out removes the saved Web API session.
+Start Soloist and select **Sonvyr Desktop** in the official Spotify app on the same local network to pair it for the first time. Later launches restore the pairing. Sonvyr controls playback using the existing Spotify Web API integration. Soloist also exposes its local WebSocket interface on loopback with an automatically assigned port.
 
-Playback requires a Spotify Premium account and an available Connect device. The optional local player uses librespot's separate browser authorization and may be affected by Spotify service changes. Its reusable credentials are stored in the current user's local application data directory. Sign-out stops the player. Remove the `connect` directory in Sonvyr's local data to forget its cached credentials.
+The Web API session is encrypted with Windows DPAPI for the current user and restored on startup. Signing out removes this session and stops Soloist. Closing Sonvyr also stops its Soloist process. Soloist pairing and its key remain saved. Remove `soloist/data` while Soloist is stopped to forget them. Old `connect` data from earlier versions is unused and can be removed.
+
+Use **Install / update Soloist** to replace an expired build. Soloist is downloaded at runtime from Spotify and is excluded from Sonvyr release artifacts. Its license notices are retained next to its executable. Audio quality is managed by Soloist. Normalization can be set in Sonvyr and applies after restarting the player.
+
+See the [Soloist setup guide](https://developer.spotify.com/personal/documentation/soloist/tutorials/getting-started). Each user generates a private key. Never distribute a shared key.
 
 Sonvyr is unofficial and has no affiliation with Spotify. Spotify and its marks belong to their respective owners. Use is subject to the [Spotify Developer Policy](https://developer.spotify.com/policy) and [Developer Terms](https://developer.spotify.com/terms). Spotify may require written permission for products that replace its core experience. Development Mode is intended for personal use.
+
+## Desktop interface
+
+Sonvyr includes Inter typography, its own Windows icon, SVG controls, a dark mint theme, active-track highlighting and navigation transitions. Appearance settings offer compact rows, accent colors and reduced motion. Sliders apply playback changes on release. Artwork requests are deduplicated and limited to six concurrent downloads.
 
 ## Build on Windows
 
@@ -32,12 +40,11 @@ Install the stable Rust toolchain, Visual Studio Build Tools with the C++ deskto
 ```powershell
 cargo test --locked
 cargo build --release --locked
-& "${env:ProgramFiles(x86)}\NSIS\makensis.exe" installer/Sonvyr.nsi
+./scripts/package.ps1
 ```
 
-The installer is written to `target/Sonvyr-Setup.exe`. The app stores settings and local-player credentials under the current user's local application data. Uninstalling preserves this data.
+The packaging script includes the x64 Visual C++ runtime DLLs from the Visual Studio redistributable directory. The installer is written to `target/Sonvyr-Setup.exe`. The app stores settings and local-player credentials under the current user's local application data. Uninstalling preserves this data.
 
-The build pins `vergen` 9.0.6 because librespot 0.8.0's published build script is incompatible with vergen 9.1. Remove the pin after upgrading to a fixed librespot release.
 
 ## Updates
 

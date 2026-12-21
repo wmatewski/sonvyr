@@ -39,7 +39,7 @@ jobs:
         run: |
           $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
           if (!(Test-Path $nsis)) { choco install nsis -y --no-progress }
-          & $nsis "/DVERSION=$env:SONVYR_VERSION" installer/Sonvyr.nsi
+          & ./scripts/package.ps1 -Version $env:SONVYR_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish release
         if: github.event_name == 'push' || inputs.publish

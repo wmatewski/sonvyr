@@ -22,12 +22,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BG: Color = Color::from_rgb(0.055, 0.065, 0.10);
-const SIDE: Color = Color::from_rgb(0.075, 0.085, 0.13);
-const PANEL: Color = Color::from_rgb(0.105, 0.12, 0.18);
-const CARD: Color = Color::from_rgb(0.14, 0.16, 0.23);
-const ACCENT: Color = Color::from_rgb(0.57, 0.96, 0.81);
-const MUTED: Color = Color::from_rgb(0.63, 0.67, 0.75);
+const BG: Color = Color::from_rgb(0.043, 0.055, 0.058);
+const SIDE: Color = Color::from_rgb(0.059, 0.075, 0.078);
+const PANEL: Color = Color::from_rgb(0.075, 0.094, 0.098);
+const CARD: Color = Color::from_rgb(0.11, 0.133, 0.137);
+const ACCENT: Color = Color::from_rgb(0.647, 0.949, 0.784);
+const MUTED: Color = Color::from_rgb(0.64, 0.70, 0.70);
 const WHITE: Color = Color::from_rgb(0.95, 0.96, 0.99);
 const FILL: Length = Length::Fill;
 
@@ -81,7 +81,12 @@ fn parse_item(v: &Value) -> Item {
     let art = v["album"]["images"]
         .as_array()
         .or_else(|| v["images"].as_array())
-        .and_then(|a| a.first())
+        .and_then(|a| {
+            a.iter()
+                .rev()
+                .find(|image| image["width"].as_u64().unwrap_or(0) >= 160)
+                .or_else(|| a.first())
+        })
         .and_then(|x| x["url"].as_str())
         .unwrap_or("")
         .to_string();
@@ -140,6 +145,8 @@ struct App {
     notice: String,
     user: String,
     local_starting: bool,
+    soloist_key: String,
+    soloist_busy: bool,
     update: Option<String>,
     volume: f32,
     shuffle: bool,
@@ -161,9 +168,7 @@ enum Message {
     Compact(bool),
     LocalFallback(bool),
     Accent(String),
-    Bitrate(u16),
     Normalization(bool),
-    Gapless(bool),
     CheckUpdates(bool),
     Animations(bool),
     ResetSettings,
@@ -175,7 +180,6 @@ enum Message {
     Search,
     SearchKind(String),
     Response(String, Result<Value, String>),
-    Action(String, reqwest::Method, String, Option<Value>),
     Play(Item),
     PlaybackStarted(Result<(), String>),
     Toggle,
@@ -183,8 +187,16 @@ enum Message {
     Previous,
     Seek(f32),
     Volume(f32),
+    CommitVolume,
+    CommitSeek,
     Like,
     Device(String),
+    SoloistKey(String),
+    SoloistSave,
+    SoloistInstall,
+    SoloistDone(Result<(), String>),
+    SoloistDashboard,
+    LocalStop,
     Local,
     LocalReady(Result<(), String>),
     Tick,
@@ -227,6 +239,8 @@ impl Default for App {
             notice: String::new(),
             user: String::new(),
             local_starting: false,
+            soloist_key: String::new(),
+            soloist_busy: false,
             update: None,
             volume: 0.5,
             shuffle: false,
@@ -243,9 +257,33 @@ impl Default for App {
 }
 
 fn main() -> iced::Result {
+    if std::env::args().any(|arg| arg == "--install-soloist") {
+        let result = tokio::runtime::Runtime::new()
+            .expect("Soloist setup runtime")
+            .block_on(local_player::install());
+        if let Err(error) = &result {
+            let _ = std::fs::create_dir_all(backend::data_dir());
+            let _ = std::fs::write(backend::data_dir().join("soloist-install-error.txt"), error);
+        }
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
+        }
+        let id: Vec<u16> = "Sonvyr.Desktop".encode_utf16().chain(Some(0)).collect();
+        SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
     iced::application(
         || {
-            let app = App::default();
+            let mut app = App::default();
+            if std::env::args().any(|arg| arg == "--setup-soloist") {
+                app.page = Page::Settings;
+                app.settings_tab = SettingsTab::Playback;
+            }
             let restore = Task::perform(
                 backend::restore(backend::CLIENT_ID.into()),
                 Message::Restored,
@@ -261,18 +299,48 @@ fn main() -> iced::Result {
         App::view,
     )
     .title("Sonvyr")
-    .theme(|_: &App| Theme::Dark)
+    .font(include_bytes!("../assets/InterVariable.ttf").as_slice())
+    .default_font(iced::Font::with_name("Inter Variable"))
+    .theme(|app: &App| {
+        Theme::custom(
+            "Sonvyr",
+            iced::theme::Palette {
+                background: BG,
+                text: WHITE,
+                primary: app.accent(),
+                success: ACCENT,
+                warning: Color::from_rgb(0.94, 0.77, 0.43),
+                danger: Color::from_rgb(0.96, 0.48, 0.48),
+            },
+        )
+    })
     .subscription(|app: &App| {
         let tick = iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick);
-        let frame =
-            if app.preferences.animations && (app.transition_started.is_some() || app.playing) {
-                iced::time::every(Duration::from_millis(33)).map(|_| Message::Frame)
+        let frame = if app.transition_started.is_some() && app.preferences.animations {
+            iced::time::every(Duration::from_millis(16)).map(|_| Message::Frame)
+        } else if app.playing {
+            iced::time::every(Duration::from_millis(if app.preferences.animations {
+                33
             } else {
-                iced::Subscription::none()
-            };
+                1000
+            }))
+            .map(|_| Message::Frame)
+        } else {
+            iced::Subscription::none()
+        };
         iced::Subscription::batch([tick, frame])
     })
-    .window_size((1200.0, 780.0))
+    .window(iced::window::Settings {
+        size: iced::Size::new(1280.0, 820.0),
+        min_size: Some(iced::Size::new(1000.0, 680.0)),
+        icon: {
+            let pixels = ::image::load_from_memory(include_bytes!("../assets/sonvyr.png"))
+                .expect("Application icon")
+                .into_rgba8();
+            iced::window::icon::from_rgba(pixels.to_vec(), pixels.width(), pixels.height()).ok()
+        },
+        ..Default::default()
+    })
     .run()
 }
 
@@ -331,18 +399,31 @@ impl App {
         ])
     }
     fn fetch_art(&self, list: &[Item]) -> Task<Message> {
+        let mut urls = std::collections::HashSet::new();
         Task::batch(
             list.iter()
-                .filter(|i| i.art.starts_with("https://") && !self.art.contains_key(&i.art))
+                .filter(|i| {
+                    i.art.starts_with("https://")
+                        && !self.art.contains_key(&i.art)
+                        && urls.insert(i.art.clone())
+                })
                 .map(|i| {
                     let url = i.art.clone();
                     Task::perform(
                         async move {
                             let result = async {
-                                let r = reqwest::Client::builder()
-                                    .timeout(Duration::from_secs(12))
-                                    .build()
-                                    .ok()?
+                                static LIMIT: tokio::sync::Semaphore =
+                                    tokio::sync::Semaphore::const_new(6);
+                                let _permit = LIMIT.acquire().await.ok()?;
+                                static HTTP: std::sync::OnceLock<reqwest::Client> =
+                                    std::sync::OnceLock::new();
+                                let r = HTTP
+                                    .get_or_init(|| {
+                                        reqwest::Client::builder()
+                                            .timeout(Duration::from_secs(12))
+                                            .build()
+                                            .expect("Artwork HTTP client")
+                                    })
                                     .get(&url)
                                     .send()
                                     .await
@@ -424,16 +505,8 @@ impl App {
                 self.preferences.accent = value;
                 self.save_preferences()
             }
-            Message::Bitrate(value) => {
-                self.preferences.bitrate = value;
-                self.save_preferences()
-            }
             Message::Normalization(value) => {
                 self.preferences.normalization = value;
-                self.save_preferences()
-            }
-            Message::Gapless(value) => {
-                self.preferences.gapless = value;
                 self.save_preferences()
             }
             Message::CheckUpdates(value) => {
@@ -536,7 +609,6 @@ impl App {
                 self.results.clear();
                 self.update(Message::Search)
             }
-            Message::Action(key, method, path, body) => self.request(&key, method, path, body),
             Message::Response(key, result) => {
                 let v = match result {
                     Ok(v) => v,
@@ -556,14 +628,12 @@ impl App {
                     &v
                 };
                 if let Some(next) = page["next"].as_str() {
-                    if let Ok(url) = url::Url::parse(next) {
-                        if url.scheme() == "https" && url.host_str() == Some("api.spotify.com") {
-                            if let Some(path) =
-                                url.as_str().strip_prefix("https://api.spotify.com/v1")
-                            {
-                                self.next_pages.insert(base_key.into(), path.into());
-                            }
-                        }
+                    if let Ok(url) = url::Url::parse(next)
+                        && url.scheme() == "https"
+                        && url.host_str() == Some("api.spotify.com")
+                        && let Some(path) = url.as_str().strip_prefix("https://api.spotify.com/v1")
+                    {
+                        self.next_pages.insert(base_key.into(), path.into());
                     }
                 } else {
                     self.next_pages.remove(base_key);
@@ -626,9 +696,9 @@ impl App {
                     }
                     "created" | "added" => {
                         self.notice = if key == "created" {
-                            "Playlist created."
+                            "Playlista została utworzona."
                         } else {
-                            "Track added to playlist."
+                            "Utwór został dodany do playlisty."
                         }
                         .into();
                         self.page = Page::Library;
@@ -715,20 +785,30 @@ impl App {
                 let ms = (self.current.as_ref().map_or(0, |i| i.duration) as f32
                     * p.clamp(0.0, 1.0)) as u64;
                 self.progress = ms;
-                self.command(
-                    reqwest::Method::PUT,
-                    &format!("/me/player/seek?position_ms={ms}"),
-                    None,
-                )
+                self.playback_anchor = if self.playing {
+                    Some((Instant::now(), ms))
+                } else {
+                    None
+                };
+                Task::none()
             }
             Message::Volume(p) => {
                 self.volume = p;
-                self.command(
-                    reqwest::Method::PUT,
-                    &format!("/me/player/volume?volume_percent={}", (p * 100.0) as u32),
-                    None,
-                )
+                Task::none()
             }
+            Message::CommitSeek => self.command(
+                reqwest::Method::PUT,
+                &format!("/me/player/seek?position_ms={}", self.progress),
+                None,
+            ),
+            Message::CommitVolume => self.command(
+                reqwest::Method::PUT,
+                &format!(
+                    "/me/player/volume?volume_percent={}",
+                    (self.volume * 100.0).round() as u32
+                ),
+                None,
+            ),
             Message::Shuffle => self.command(
                 reqwest::Method::PUT,
                 &format!("/me/player/shuffle?state={}", !self.shuffle),
@@ -803,19 +883,57 @@ impl App {
                 "/me/player",
                 Some(json!({"device_ids":[id],"play":false})),
             ),
+            Message::SoloistKey(value) => {
+                self.soloist_key = value;
+                Task::none()
+            }
+            Message::SoloistDashboard => {
+                if let Err(e) = webbrowser::open("https://developer.spotify.com/dashboard/soloist")
+                {
+                    self.notice = e.to_string();
+                }
+                Task::none()
+            }
+            Message::SoloistSave => {
+                if self.soloist_busy {
+                    return Task::none();
+                }
+                self.soloist_busy = true;
+                Task::perform(
+                    local_player::save_key(std::mem::take(&mut self.soloist_key)),
+                    Message::SoloistDone,
+                )
+            }
+            Message::SoloistInstall => {
+                if self.soloist_busy {
+                    return Task::none();
+                }
+                self.soloist_busy = true;
+                self.notice = "Pobieranie Soloist z serwera Spotify…".into();
+                Task::perform(local_player::install(), Message::SoloistDone)
+            }
+            Message::SoloistDone(result) => {
+                self.soloist_busy = false;
+                self.notice = match result { Ok(()) => "Gotowe. Uruchom Soloist i wybierz Sonvyr Desktop w Spotify Connect. Zapis klucza nie sprawdza jego ważności.".into(), Err(e) => e };
+                Task::none()
+            }
+            Message::LocalStop => {
+                local_player::stop();
+                Task::none()
+            }
             Message::Local => {
-                if self.local_starting {
+                if self.local_starting || self.soloist_busy {
                     return Task::none();
                 }
                 self.local_starting = true;
-                self.notice = "Starting local player. A browser authorization may open.".into();
+                self.notice = "Uruchamianie Soloist…".into();
                 Task::perform(local_player::start(), Message::LocalReady)
             }
             Message::LocalReady(r) => {
                 self.local_starting = false;
                 self.notice = match r {
-                    Ok(()) => "Sonvyr Desktop is available in Connect.".into(),
-                    Err(e) => format!("Local player: {e}"),
+                    Ok(()) => "Soloist działa. Przy pierwszym uruchomieniu wybierz Sonvyr Desktop w aplikacji Spotify na tej samej sieci.".into(),
+                    Err(e) => format!("Soloist — {e}"),
                 };
                 self.get("devices", "/me/player/devices")
             }
@@ -845,6 +963,15 @@ impl App {
                 Task::none()
             }
             Message::Art(url, Some(bytes)) => {
+                if self.art.len() >= 256
+                    && let Some(old) = self
+                        .art
+                        .keys()
+                        .find(|key| self.current.as_ref().is_none_or(|item| item.art != **key))
+                        .cloned()
+                {
+                    self.art.remove(&old);
+                }
                 self.art.insert(url, image::Handle::from_bytes(bytes));
                 Task::none()
             }
@@ -853,7 +980,7 @@ impl App {
             Message::UpdateChecked(r) => {
                 match r {
                     Ok(Some(v)) => {
-                        self.notice = format!("Update {v} is available.");
+                        self.notice = format!("Dostępna aktualizacja {v}.");
                         self.update = Some(v);
                     }
                     Ok(None) => {
@@ -868,7 +995,10 @@ impl App {
                 Task::perform(updater::install(), Message::Installed)
             }
             Message::Installed(r) => match r {
-                Ok(()) => std::process::exit(0),
+                Ok(()) => {
+                    local_player::stop();
+                    std::process::exit(0)
+                }
                 Err(e) => {
                     self.notice = e;
                     Task::none()
@@ -885,7 +1015,7 @@ impl App {
                 .content_fit(iced::ContentFit::Cover)
                 .into()
         } else {
-            container(text("♪").size(size * 0.43).color(ACCENT))
+            container(icons::element("music", "#a5f2c8", size * 0.38))
                 .width(size)
                 .height(size)
                 .align_x(Horizontal::Center)
@@ -931,7 +1061,7 @@ impl App {
                         text(i.subtitle.clone()).size(12).color(MUTED)
                     ]
                     .width(FILL),
-                    text("Otwórz  ›").size(13).color(self.accent())
+                    icons::element("arrow", "#a5f2c8", 18.0)
                 ]
                 .spacing(12)
                 .align_y(Vertical::Center),
@@ -942,11 +1072,17 @@ impl App {
             .on_press(Message::Go(page))
             .into();
         }
+        let active = self
+            .current
+            .as_ref()
+            .is_some_and(|track| track.uri == i.uri);
         let line = row![
             container(text(format!("{:02}", n + 1)).size(12).color(MUTED)).width(26),
             self.art(i, 46.0),
             column![
-                text(i.name.clone()).size(15).color(WHITE),
+                text(i.name.clone())
+                    .size(15)
+                    .color(if active { self.accent() } else { WHITE }),
                 text(i.subtitle.clone()).size(12).color(MUTED)
             ]
             .spacing(3)
@@ -958,12 +1094,11 @@ impl App {
         let play = button(line)
             .width(FILL)
             .padding([if self.preferences.compact { 5 } else { 9 }, 10])
-            .style(|_, s| button_style(PANEL, s))
+            .style(move |_, s| button_style(if active { CARD } else { PANEL }, s))
             .on_press(Message::Play(i.clone()));
         container(
             row![
                 play,
-                icon_button("play", "Odtwórz", Message::Play(i.clone()), true),
                 icon_button(
                     "queue",
                     "Do kolejki",
@@ -986,9 +1121,11 @@ impl App {
     fn view(&self) -> Element<'_, Message> {
         let mut sidebar = column![
             row![
-                container(icons::element("music", "#10251f", 23.0))
-                    .padding(8)
-                    .style(move |_| surface(self.accent(), 13.0)),
+                image(image::Handle::from_bytes(
+                    include_bytes!("../assets/sonvyr.png").as_slice()
+                ))
+                .width(42)
+                .height(42),
                 text("Sonvyr").size(26).color(WHITE)
             ]
             .spacing(11)
@@ -1022,7 +1159,7 @@ impl App {
         sidebar = sidebar.push(scrollable(playlists).height(FILL));
         let side = container(sidebar)
             .padding(18)
-            .width(220)
+            .width(232)
             .height(FILL)
             .style(|_| surface(SIDE, 0.0));
         let mut content = column![].spacing(18);
@@ -1062,8 +1199,7 @@ impl App {
                 };
                 let hero = row![
                     column![
-                        text("TWÓJ MUZYCZNY PULS").size(11).color(self.accent()),
-                        text(greeting).size(36).color(WHITE),
+                        text(greeting).size(38).color(WHITE),
                         text("Odkrywaj muzykę i słuchaj na swoim urządzeniu.")
                             .size(15)
                             .color(MUTED)
@@ -1076,7 +1212,7 @@ impl App {
                 .align_y(Vertical::Center);
                 content = content.push(
                     container(hero)
-                        .padding(26)
+                        .padding(32)
                         .width(FILL)
                         .style(|_| hero_surface()),
                 );
@@ -1111,6 +1247,7 @@ impl App {
                         row![
                             text_input("Artyści, utwory, albumy…", &self.query)
                                 .on_input(Message::Query)
+                                .style(input_style)
                                 .on_submit(Message::Search)
                                 .padding(12),
                             action_button("Szukaj", Message::Search)
@@ -1122,10 +1259,17 @@ impl App {
                         action_button("Utwory", Message::SearchKind("track".into())),
                         action_button("Albumy", Message::SearchKind("album".into())),
                         action_button("Artyści", Message::SearchKind("artist".into())),
-                        action_button("Playlists", Message::SearchKind("playlist".into()))
+                        action_button("Playlisty", Message::SearchKind("playlist".into()))
                     ]
                     .spacing(8),
                 );
+                if self.results.is_empty() {
+                    content = content.push(empty_state(
+                        "search",
+                        "Znajdź coś dla siebie",
+                        "Wpisz tytuł, wykonawcę lub album i wybierz Szukaj.",
+                    ));
+                }
                 for (n, i) in self.results.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
                 }
@@ -1137,6 +1281,7 @@ impl App {
                         row![
                             text_input("Nazwa nowej playlisty", &self.playlist_name)
                                 .on_input(Message::PlaylistName)
+                                .style(input_style)
                                 .on_submit(Message::CreatePlaylist)
                                 .padding(10),
                             action_button("Utwórz playlistę", Message::CreatePlaylist)
@@ -1172,14 +1317,14 @@ impl App {
             }
             Page::Playlist(_, name) => {
                 content = content
-                    .push(text("PLAYLIST").size(11).color(ACCENT))
+                    .push(text("PLAYLISTA").size(11).color(ACCENT))
                     .push(text(name.clone()).size(32).color(WHITE));
                 for (n, i) in self.playlist_tracks.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
                 }
                 if self.next_pages.contains_key("playlist") {
                     content = content.push(action_button(
-                        "More tracks",
+                        "Więcej utworów",
                         Message::More("playlist".into()),
                     ));
                 }
@@ -1188,7 +1333,7 @@ impl App {
                 let (label, key) = if matches!(self.page, Page::Album(..)) {
                     ("ALBUM", "album")
                 } else {
-                    ("ARTIST", "artist")
+                    ("ARTYSTA", "artist")
                 };
                 content = content
                     .push(text(label).size(11).color(ACCENT))
@@ -1197,7 +1342,7 @@ impl App {
                     content = content.push(self.track_row(i, n));
                 }
                 if self.next_pages.contains_key(key) {
-                    content = content.push(action_button("More", Message::More(key.into())));
+                    content = content.push(action_button("Więcej", Message::More(key.into())));
                 }
             }
             Page::Devices => {
@@ -1211,13 +1356,24 @@ impl App {
                         .color(MUTED),
                     )
                     .push(action_button(
-                        if self.local_starting {
+                        if self.local_starting || self.soloist_busy {
                             "Uruchamianie…"
                         } else {
                             "Uruchom Sonvyr Desktop"
                         },
                         Message::Local,
                     ));
+                if self.devices.is_empty() {
+                    content = content.push(empty_state(
+                        "devices",
+                        "Brak dostępnych urządzeń",
+                        "Uruchom Soloist lub Spotify, a następnie odśwież listę.",
+                    ));
+                }
+                content = content.push(action_button(
+                    "Odśwież urządzenia",
+                    Message::Go(Page::Devices),
+                ));
                 for d in &self.devices {
                     if !d.id.is_empty() {
                         content = content.push(
@@ -1237,6 +1393,13 @@ impl App {
                 content = content
                     .push(text("Kolejka odtwarzania").size(34).color(WHITE))
                     .push(text("Następne utwory na aktywnym urządzeniu Connect.").color(MUTED));
+                if self.queue.is_empty() {
+                    content = content.push(empty_state(
+                        "queue",
+                        "Kolejka jest pusta",
+                        "Dodaj utwór przyciskiem kolejki obok jego tytułu.",
+                    ));
+                }
                 for (n, i) in self.queue.iter().enumerate() {
                     content = content.push(self.track_row(i, n));
                 }
@@ -1269,15 +1432,16 @@ impl App {
                     SettingsTab::Playback => settings_card("Odtwarzanie", column![
                         toggler(self.preferences.local_fallback).label("Automatycznie uruchamiaj lokalny odtwarzacz, gdy brak urządzenia")
                             .on_toggle(Message::LocalFallback),
-                        text("Przy pierwszym uruchomieniu lokalny odtwarzacz może poprosić o osobną autoryzację Spotify.").color(MUTED),
-                        text("Jakość lokalnego dźwięku").size(17).color(WHITE),
-                        row![action_button("96 kb/s", Message::Bitrate(96)),
-                            action_button("160 kb/s", Message::Bitrate(160)),
-                            action_button("320 kb/s", Message::Bitrate(320))].spacing(8),
-                        text(format!("Wybrano {} kb/s", self.preferences.bitrate)).color(ACCENT),
+                        row![icons::element("devices", "#a5f2c8", 22.0), text(local_player::status()).color(ACCENT)].spacing(12).align_y(Vertical::Center),
+                        text("Soloist jest pobierany bezpośrednio od Spotify. Wygeneruj własny klucz na koncie Premium.").color(MUTED),
+                        setup_button(if self.soloist_busy { "Pobieranie lub zapisywanie…" } else { "Zainstaluj / zaktualizuj Soloist" }, Message::SoloistInstall, !self.soloist_busy && !self.local_starting),
+                        action_button("Uzyskaj klucz Soloist", Message::SoloistDashboard),
+                        text_input("Wklej prywatny klucz API Soloist", &self.soloist_key).secure(true).on_input(Message::SoloistKey).style(input_style).padding(12),
+                        setup_button("Zapisz klucz", Message::SoloistSave, !self.soloist_busy && !self.soloist_key.trim().is_empty() && !self.local_starting),
+                        text("Po zapisaniu klucza uruchom Soloist i wybierz Sonvyr Desktop w Spotify Connect. Kolejne uruchomienia zachowują parowanie.").color(MUTED),
+                        row![setup_button("Uruchom Soloist", Message::Local, !self.soloist_busy && !self.local_starting), setup_button("Zatrzymaj Soloist", Message::LocalStop, !self.soloist_busy)].spacing(8),
                         toggler(self.preferences.normalization).label("Normalizacja głośności").on_toggle(Message::Normalization),
-                        toggler(self.preferences.gapless).label("Odtwarzanie bez przerw").on_toggle(Message::Gapless),
-                        text("Ustawienia dźwięku lokalnego obowiązują po ponownym uruchomieniu Sonvyr.").size(13).color(MUTED),
+                        text("Zmiana normalizacji wymaga zatrzymania i uruchomienia Soloist.").size(13).color(MUTED),
                         action_button("Urządzenia Spotify Connect", Message::Go(Page::Devices))
                     ].spacing(12).into()),
                     SettingsTab::Appearance => settings_card("Wygląd interfejsu", column![
@@ -1298,7 +1462,7 @@ impl App {
                     ].spacing(12).into()),
                     SettingsTab::About => settings_card("Sonvyr", column![
                         text("Niezależny, otwartoźródłowy klient muzyczny na Windows.").color(MUTED),
-                        text(format!("Wersja {} · Rust / Iced / librespot / rspotify", env!("CARGO_PKG_VERSION"))).color(WHITE),
+                        text(format!("Wersja {} · Rust / Iced / Soloist / rspotify", env!("CARGO_PKG_VERSION"))).color(WHITE),
                         text("Sonvyr nie jest powiązany ze Spotify.").color(MUTED)
                     ].spacing(12).into()),
                 };
@@ -1311,6 +1475,7 @@ impl App {
                     icons::element("search", "#a1abc1", 19.0),
                     text_input("Szukaj w Spotify…", &self.query)
                         .on_input(Message::Query)
+                        .style(input_style)
                         .on_submit(Message::Search)
                         .padding(10)
                 ]
@@ -1357,7 +1522,7 @@ impl App {
         let main = column![header, body].width(FILL).height(FILL);
         let current = self.current.clone().unwrap_or_default();
         let info = row![
-            self.art(&current, 50.0),
+            self.art(&current, 64.0),
             column![
                 text(if current.name.is_empty() {
                     "Nic nie gra".into()
@@ -1411,7 +1576,9 @@ impl App {
             controls,
             row![
                 text(backend::duration(self.progress)).size(11).color(MUTED),
-                slider(0.0..=1.0, fraction, Message::Seek).step(0.01_f32),
+                slider(0.0..=1.0, fraction, Message::Seek)
+                    .step(0.001_f32)
+                    .on_release(Message::CommitSeek),
                 text(backend::duration(current.duration))
                     .size(11)
                     .color(MUTED)
@@ -1423,8 +1590,16 @@ impl App {
         .align_x(Horizontal::Center)
         .width(Length::FillPortion(3));
         let volume = column![
-            text("Głośność").size(11).color(MUTED),
-            slider(0.0..=1.0, self.volume, Message::Volume).step(0.05_f32)
+            row![
+                icons::element("volume", "#a4b3b3", 16.0),
+                text(format!("{}%", (self.volume * 100.0).round() as u32))
+                    .size(11)
+                    .color(MUTED)
+            ]
+            .spacing(8),
+            slider(0.0..=1.0, self.volume, Message::Volume)
+                .step(0.01_f32)
+                .on_release(Message::CommitVolume)
         ]
         .spacing(4)
         .width(Length::FillPortion(1));
@@ -1433,7 +1608,7 @@ impl App {
                 .spacing(20)
                 .align_y(Vertical::Center),
         )
-        .padding([12, 20])
+        .padding([16, 24])
         .width(FILL)
         .style(|_| surface(SIDE, 0.0));
         column![row![side, main].height(FILL), bottom]
@@ -1458,7 +1633,7 @@ impl App {
             let mut line = row![].spacing(10);
             for p in chunk {
                 let card = column![
-                    self.art(p, 90.0),
+                    self.art(p, 140.0),
                     text(p.name.clone()).size(15).color(WHITE)
                 ]
                 .spacing(8);
@@ -1470,12 +1645,38 @@ impl App {
                         .on_press(Message::Go(Page::Playlist(p.id.clone(), p.name.clone()))),
                 );
             }
+            for _ in chunk.len()..3 {
+                line = line.push(Space::new().width(Length::FillPortion(1)));
+            }
             grid = grid.push(line);
         }
         grid.into()
     }
 }
 
+fn empty_state<'a>(icon: &str, title: &str, detail: &str) -> Element<'a, Message> {
+    container(
+        column![
+            icons::element(icon, "#a5f2c8", 32.0),
+            text(title.to_owned()).size(22).color(WHITE),
+            text(detail.to_owned()).size(14).color(MUTED)
+        ]
+        .spacing(14)
+        .align_x(Horizontal::Center),
+    )
+    .padding(40)
+    .width(FILL)
+    .align_x(Horizontal::Center)
+    .into()
+}
+fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    style.border.radius = 10.0.into();
+    style.background = Background::Color(PANEL);
+    style.value = WHITE;
+    style.placeholder = MUTED;
+    style
+}
 fn surface(color: Color, radius: f32) -> container::Style {
     container::Style {
         background: Some(Background::Color(color)),
@@ -1485,8 +1686,8 @@ fn surface(color: Color, radius: f32) -> container::Style {
 }
 fn hero_surface() -> container::Style {
     let gradient = iced::gradient::Linear::new(0.35)
-        .add_stop(0.0, Color::from_rgb(0.12, 0.28, 0.27))
-        .add_stop(1.0, Color::from_rgb(0.19, 0.17, 0.31));
+        .add_stop(0.0, Color::from_rgb(0.09, 0.20, 0.17))
+        .add_stop(1.0, Color::from_rgb(0.075, 0.11, 0.12));
     container::Style {
         background: Some(Background::Gradient(gradient.into())),
         border: Border::default().rounded(20),
@@ -1519,13 +1720,20 @@ fn icon_button(
     msg: Message,
     highlighted: bool,
 ) -> Element<'static, Message> {
+    let transport = matches!(icon, "play" | "pause");
     let b = button(icons::element(
         icon,
         if highlighted { "#10251f" } else { "#dce4f2" },
-        19.0,
+        if transport { 22.0 } else { 18.0 },
     ))
-    .padding(9)
-    .style(move |_, s| button_style(if highlighted { ACCENT } else { CARD }, s))
+    .padding(if transport { 13 } else { 10 })
+    .style(move |_, s| {
+        let mut style = button_style(if highlighted { ACCENT } else { CARD }, s);
+        if transport {
+            style.border.radius = 32.0.into();
+        }
+        style
+    })
     .on_press(msg);
     tooltip(
         b,
@@ -1550,14 +1758,73 @@ fn button_style(color: Color, status: button::Status) -> button::Style {
     button::Style {
         background: Some(Background::Color(c)),
         text_color: WHITE,
-        border: Border::default().rounded(9),
+        border: Border {
+            color: if matches!(status, button::Status::Hovered) {
+                Color::from_rgba(0.65, 0.95, 0.78, 0.30)
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 1.0,
+            radius: 11.0.into(),
+        },
         ..Default::default()
     }
 }
 fn action_button(label: &str, msg: Message) -> Element<'_, Message> {
-    button(text(label).size(14))
-        .padding([9, 13])
-        .style(|_, s| button_style(CARD, s))
-        .on_press(msg)
-        .into()
+    setup_button(label, msg, true)
+}
+fn setup_button(label: &str, msg: Message, enabled: bool) -> Element<'_, Message> {
+    let (icon, primary) = match &msg {
+        Message::Login => ("user", true),
+        Message::SoloistInstall | Message::Install => ("download", true),
+        Message::SoloistSave | Message::SoloistDashboard => ("key", false),
+        Message::Local => ("play", true),
+        Message::LocalStop => ("pause", false),
+        Message::Search => ("search", true),
+        Message::CreatePlaylist => ("plus", true),
+        Message::Go(Page::Devices) => ("devices", false),
+        _ => ("arrow", false),
+    };
+    let foreground = if !enabled {
+        MUTED
+    } else if primary {
+        BG
+    } else {
+        WHITE
+    };
+    button(
+        row![
+            icons::element(
+                icon,
+                if !enabled {
+                    "#a4b3b3"
+                } else if primary {
+                    "#101b1a"
+                } else {
+                    "#dce4e4"
+                },
+                17.0
+            ),
+            text(label).size(14).color(foreground)
+        ]
+        .spacing(9)
+        .align_y(Vertical::Center),
+    )
+    .padding([11, 16])
+    .style(move |_, status| {
+        let mut style = button_style(if primary { ACCENT } else { CARD }, status);
+        if matches!(status, button::Status::Disabled) {
+            style.background = Some(Background::Color(PANEL));
+            style.text_color = MUTED;
+        }
+        style
+    })
+    .on_press_maybe(enabled.then_some(msg))
+    .into()
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        local_player::stop();
+    }
 }

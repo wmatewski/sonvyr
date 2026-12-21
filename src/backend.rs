@@ -24,9 +24,7 @@ pub struct Settings {
     pub compact: bool,
     pub local_fallback: bool,
     pub accent: String,
-    pub bitrate: u16,
     pub normalization: bool,
-    pub gapless: bool,
     pub check_updates: bool,
     pub animations: bool,
 }
@@ -37,9 +35,7 @@ impl Default for Settings {
             compact: false,
             local_fallback: true,
             accent: "mint".into(),
-            bitrate: 320,
             normalization: false,
-            gapless: true,
             check_updates: true,
             animations: true,
         }
@@ -161,10 +157,10 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
     let _ = stream.write_all(response.as_bytes()).await;
     token_result?;
     session_store::activate();
-    if let Ok(guard) = client.get_token().lock().await {
-        if let Some(token) = guard.as_ref() {
-            let _ = session_store::save(token);
-        }
+    if let Ok(guard) = client.get_token().lock().await
+        && let Some(token) = guard.as_ref()
+    {
+        let _ = session_store::save(token);
     }
     Ok(client)
 }
@@ -193,10 +189,10 @@ pub async fn restore(id: String) -> Option<AuthCodePkceSpotify> {
         return None;
     }
     session_store::activate();
-    if let Ok(guard) = client.get_token().lock().await {
-        if let Some(token) = guard.as_ref() {
-            let _ = session_store::save(token);
-        }
+    if let Ok(guard) = client.get_token().lock().await
+        && let Some(token) = guard.as_ref()
+    {
+        let _ = session_store::save(token);
     }
     Some(client)
 }
@@ -222,10 +218,13 @@ pub async fn api(
         let _ = session_store::save(token);
         token.access_token.clone()
     };
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| e.to_string())?;
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .build()
+            .expect("HTTP client")
+    });
     let expects_json = method == reqwest::Method::GET;
     let mut request = http
         .request(method, format!("https://api.spotify.com/v1{path}"))

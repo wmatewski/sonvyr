@@ -1,6 +1,6 @@
 [package]
 name = "sonvyr"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "An independent native desktop music companion for Spotify"
@@ -8,10 +8,9 @@ description = "An independent native desktop music companion for Spotify"
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-librespot = "0.8"
-librespot-oauth = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 rspotify = { version = "0.16", features = ["client-reqwest", "reqwest-native-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
 reqwest = { version = "0.13", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,8 +22,7 @@ directories = "6"
 rand = "0.10"
 
 [build-dependencies]
-# librespot 0.8.0 requires the pre-9.1 vergen API. Remove when upstream fixes it.
-vergen = "=9.0.6"
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"

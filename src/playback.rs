@@ -23,7 +23,7 @@ pub async fn start(
 
     tokio::time::timeout(Duration::from_secs(180), local_player::start())
         .await
-        .map_err(|_| "Logowanie odtwarzacza lokalnego trwało zbyt długo.".to_string())?
+        .map_err(|_| "Uruchamianie Soloist trwało zbyt długo.".to_string())?
         .map_err(|e| format!("Nie udało się uruchomić odtwarzacza lokalnego: {e}"))?;
 
     for _ in 0..15 {
@@ -57,7 +57,7 @@ pub async fn start(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    Err("Spotify nie wykrył odtwarzacza Sonvyr. Sprawdź konto Premium i połączenie lub wybierz urządzenie w Spotify Connect.".into())
+    Err("Przy pierwszym parowaniu otwórz Spotify w tej samej sieci, wybierz Sonvyr Desktop w Spotify Connect, a następnie ponów odtwarzanie w Sonvyr.".into())
 }
 
 fn explain(error: &str) -> String {

@@ -1,7 +1,25 @@
 use iced::{Element, widget::svg};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
+static CACHE: OnceLock<Mutex<HashMap<String, svg::Handle>>> = OnceLock::new();
 
 pub fn icon(name: &str, color: &str, size: f32) -> svg::Svg<'static> {
+    let key = format!("{name}/{color}");
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    if let Some(handle) = cache.get(&key) {
+        return svg::Svg::new(handle.clone()).width(size).height(size);
+    }
     let path = match name {
+        "volume" => r#"<path d="M11 4 6 8H3v8h3l5 4zM15 8c3 2 3 6 0 8M18 5c5 4 5 10 0 14"/>"#,
+        "arrow" => r#"<path d="m9 5 7 7-7 7"/>"#,
+        "user" => r#"<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>"#,
+        "download" => r#"<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>"#,
+        "key" => r#"<circle cx="8" cy="8" r="5"/><path d="m12 12 9 9m-5-5 3-3m-6 0 3-3"/>"#,
         "home" => r#"<path d="m3 10 9-7 9 7v10H3z"/><path d="M9 20v-7h6v7"/>"#,
         "search" => r#"<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>"#,
         "library" => r#"<path d="M4 4v16M9 4v16m5-15 6 14"/>"#,
@@ -24,9 +42,9 @@ pub fn icon(name: &str, color: &str, size: f32) -> svg::Svg<'static> {
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{path}</svg>"#
     );
-    svg::Svg::new(svg::Handle::from_memory(svg.into_bytes()))
-        .width(size)
-        .height(size)
+    let handle = svg::Handle::from_memory(svg.into_bytes());
+    cache.insert(key, handle.clone());
+    svg::Svg::new(handle).width(size).height(size)
 }
 
 pub fn element(name: &str, color: &str, size: f32) -> Element<'static, crate::Message> {
