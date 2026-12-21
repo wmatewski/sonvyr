@@ -8,12 +8,16 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Transport {
     pub desired: Option<bool>,
+    pub confirmed: Option<bool>,
     in_flight: Option<(u64, bool)>,
     sequence: u64,
 }
 
 impl Transport {
     pub fn toggle(&mut self, playing: bool) -> Option<(u64, bool)> {
+        if self.in_flight.is_none() {
+            self.confirmed = Some(playing);
+        }
         self.desired = Some(!playing);
         self.dispatch()
     }
@@ -34,6 +38,9 @@ impl Transport {
             return None;
         }
         self.in_flight = None;
+        if succeeded {
+            self.confirmed = Some(sent);
+        }
         if self.desired != Some(sent) {
             return self.dispatch();
         }
@@ -53,6 +60,7 @@ impl Transport {
 
     pub fn reset(&mut self) {
         self.desired = None;
+        self.confirmed = None;
         self.in_flight = None;
         self.sequence += 1;
     }

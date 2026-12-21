@@ -584,7 +584,7 @@ impl App {
                     return Task::none();
                 }
                 if let Err(error) = result {
-                    self.set_playing(!self.playing);
+                    self.set_playing(self.transport.confirmed.unwrap_or(false));
                     self.notice = error;
                     self.browser_revision += 1;
                     self.poll_after = Instant::now();
@@ -2200,6 +2200,17 @@ mod tests {
         let _ = app.update(Message::TransportDone(1, Err("Offline".into())));
         assert!(app.playing);
         assert_eq!(app.notice, "Offline");
+        assert!(!app.transport.pending());
+    }
+
+    #[test]
+    fn failed_rapid_toggles_restore_last_confirmed_state() {
+        let mut app = connected();
+        let _ = app.update(Message::Toggle);
+        let _ = app.update(Message::Toggle);
+        let _ = app.update(Message::TransportDone(1, Err("Offline".into())));
+        let _ = app.update(Message::TransportDone(2, Err("Offline".into())));
+        assert!(app.playing);
         assert!(!app.transport.pending());
     }
 
