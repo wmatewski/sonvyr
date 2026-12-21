@@ -413,6 +413,12 @@ impl App {
         self.playback_revision += 1;
         self.poll_after = Instant::now() + Duration::from_millis(1200);
     }
+    fn refresh_playback_soon(&self) -> Task<Message> {
+        Task::perform(
+            async { tokio::time::sleep(Duration::from_millis(1250)).await },
+            |_| Message::Tick,
+        )
+    }
     fn poll_playback(&mut self) -> Task<Message> {
         if self.poll_pending
             || self.play_pending
@@ -558,8 +564,10 @@ impl App {
         match msg {
             Message::PlaybackPolled(revision, result) => {
                 self.poll_pending = false;
-                if revision != self.playback_revision
-                    || self.client.is_none()
+                if revision != self.playback_revision {
+                    return self.poll_playback();
+                }
+                if self.client.is_none()
                     || self.transport.pending()
                     || self.play_pending
                     || self.seek_dragging
@@ -591,7 +599,7 @@ impl App {
                     return self.poll_playback();
                 }
                 self.poll_after = Instant::now() + Duration::from_millis(1200);
-                Task::none()
+                self.refresh_playback_soon()
             }
             Message::Go(page) => {
                 if self.page != page {
@@ -678,7 +686,11 @@ impl App {
                 } else {
                     Instant::now()
                 };
-                self.poll_playback()
+                if self.notice.is_empty() {
+                    self.refresh_playback_soon()
+                } else {
+                    self.poll_playback()
+                }
             }
             Message::Login => {
                 if self.busy {
@@ -893,7 +905,7 @@ impl App {
                     }
                     "command" => {
                         self.invalidate_playback();
-                        return Task::none();
+                        return self.refresh_playback_soon();
                     }
                     _ => {}
                 }
