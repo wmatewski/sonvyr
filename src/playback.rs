@@ -89,6 +89,7 @@ pub async fn start(
         .map_err(|_| "Uruchamianie Soloist trwało zbyt długo.".to_string())?
         .map_err(|e| format!("Nie udało się uruchomić odtwarzacza lokalnego: {e}"))?;
 
+    let name = backend::settings().device_name;
     for _ in 0..15 {
         let devices =
             backend::api(&client, reqwest::Method::GET, "/me/player/devices", None).await?;
@@ -96,7 +97,7 @@ pub async fn start(
             .as_array()
             .into_iter()
             .flatten()
-            .find(|d| d["name"] == "Sonvyr Desktop" && d["id"].as_str().is_some())
+            .find(|d| d["name"] == name.as_str() && d["id"].as_str().is_some())
             .and_then(|d| d["id"].as_str())
         {
             backend::api(
@@ -120,7 +121,9 @@ pub async fn start(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    Err("Przy pierwszym parowaniu otwórz Spotify w tej samej sieci, wybierz Sonvyr Desktop w Spotify Connect, a następnie ponów odtwarzanie w Sonvyr.".into())
+    Err(format!(
+        "Przy pierwszym parowaniu otwórz Spotify w tej samej sieci, wybierz {name} w Spotify Connect, a następnie ponów odtwarzanie w Sonvyr."
+    ))
 }
 
 fn explain(error: &str) -> String {

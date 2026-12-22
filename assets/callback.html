@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="pl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sonvyr — {{title}}</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{min-height:100vh;display:grid;place-items:center;padding:24px;overflow:hidden;background:#141b31;color:#f6f7ff;font:15px/1.6 "Segoe UI",system-ui,sans-serif;text-align:center}
+.glow{position:fixed;width:60vmax;height:60vmax;border-radius:50%;filter:blur(90px);opacity:.45;animation:drift 14s ease-in-out infinite alternate}
+.a{background:#7b4fb8;top:-22vmax;left:-12vmax}
+.b{background:#2f6d8f;bottom:-26vmax;right:-14vmax;animation-delay:-7s}
+main{position:relative;width:min(440px,100%);padding:44px 38px 34px;border:1px solid #ffffff24;border-radius:30px;background:linear-gradient(145deg,#ffffff17,#ffffff06);box-shadow:0 30px 90px #05081599;backdrop-filter:blur(26px);animation:rise .6s cubic-bezier(.2,.8,.2,1) both}
+.brand{display:flex;gap:10px;justify-content:center;align-items:center;font-size:13px;letter-spacing:.38em;color:#e6dcff}
+.badge{width:92px;height:92px;margin:34px auto 26px;display:block}
+.badge circle,.badge path{fill:none;stroke:{{color}};stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
+.badge circle{stroke-dasharray:264;stroke-dashoffset:264;animation:draw .7s .15s ease-out forwards}
+.badge path{stroke-dasharray:90;stroke-dashoffset:90;animation:draw .45s .7s ease-out forwards}
+h1{font-size:27px;font-weight:600;line-height:1.2;margin-bottom:12px}
+p{color:#b9bfd2}
+.hint{margin-top:28px;padding-top:20px;border-top:1px solid #ffffff1a;font-size:12px;color:#9299b0}
+.bars{display:flex;gap:4px;justify-content:center;align-items:flex-end;height:20px;margin-top:14px}
+.bars i{width:4px;border-radius:2px;background:#bc9bea;animation:beat 1s ease-in-out infinite alternate}
+.bars i:nth-child(1){height:8px}.bars i:nth-child(2){height:18px;animation-delay:-.4s}.bars i:nth-child(3){height:12px;animation-delay:-.7s}.bars i:nth-child(4){height:16px;animation-delay:-.2s}
+@keyframes rise{from{opacity:0;transform:translateY(18px) scale(.97)}}
+@keyframes draw{to{stroke-dashoffset:0}}
+@keyframes drift{to{transform:translate(8vmax,6vmax) scale(1.12)}}
+@keyframes beat{to{transform:scaleY(.4)}}
+@media (prefers-reduced-motion:reduce){*{animation-duration:.01s!important;animation-iteration-count:1!important}}
+</style>
+<div class="glow a"></div><div class="glow b"></div>
+<main>
+<div class="brand"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e6dcff" stroke-width="1.75" stroke-linecap="round"><g transform="rotate(-18 12 12)"><path d="M3 7c3-3 6-2 9 0s6 3 9 0M3 12.5c3-3 6-2 9 0s6 3 9 0M3 18c3-3 6-2 9 0s6 3 9 0"/></g></svg>SONVYR</div>
+<svg class="badge" viewBox="0 0 92 92"><circle cx="46" cy="46" r="42"/><path d="{{mark}}"/></svg>
+<h1>{{title}}</h1>
+<p>{{description}}</p>
+<div class="bars"><i></i><i></i><i></i><i></i></div>
+<div class="hint">Możesz zamknąć tę kartę i wrócić do Sonvyr.</div>
+</main>
+</html>

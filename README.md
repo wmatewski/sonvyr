@@ -17,7 +17,7 @@ Choose **Zaloguj się przez Spotify** on the home screen. The browser handles au
 
 Maintainers can change `CLIENT_ID` in `src/backend.rs`. The Spotify application must register `http://127.0.0.1:8898/callback` as a redirect URI. Development Mode accounts must be authorized in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
 
-The Windows installer offers a Soloist component that downloads it directly from Spotify. If the download fails, retry from Settings. The installer opens the Soloist setup screen when you launch Sonvyr from its finish page. Open **Settings → Playback** to install Soloist directly from Spotify, open the API key dashboard and paste your own key into the masked input. Generating a key requires Premium. Sonvyr sends the key to `soloist setup-api-key` through stdin and clears the input. The key is never included in command arguments or settings.json. Soloist stores its own key and session under Sonvyr's local data directory in `soloist/data`. Keep this directory private.
+The Windows installer offers a Soloist component that downloads it directly from Spotify. If the download fails, retry from Settings. The installer opens the Soloist setup screen when you launch Sonvyr from its finish page. Open **Settings → Soloist** to install Soloist directly from Spotify, open the API key dashboard and paste your own key into the masked input. Generating a key requires Premium. Sonvyr sends the key to `soloist setup-api-key` through stdin and clears the input. The key is never included in command arguments or settings.json. Soloist stores its own key and session under Sonvyr's local data directory in `soloist/data`. Keep this directory private.
 
 Start Soloist and select **Sonvyr Desktop** in the official Spotify app on the same local network to pair it for the first time. Later launches restore the pairing. Sonvyr controls playback using the existing Spotify Web API integration. Soloist also exposes its local WebSocket interface on loopback with an automatically assigned port.
 
@@ -31,9 +31,9 @@ Sonvyr is unofficial and has no affiliation with Spotify. Spotify and its marks 
 
 ## Desktop interface
 
-Sonvyr includes Inter typography, its own Windows icon, SVG controls, a dark mint theme, active-track highlighting and navigation transitions. Appearance settings offer compact rows, accent colors and reduced motion. Sliders apply playback changes on release. Artwork requests are deduplicated and limited to six concurrent downloads.
+Version 0.4.0 rebuilds the native interface in the style of the official Spotify client, with its own title bar: a library sidebar, home with shortcuts and card shelves, playlist, album, artist, search and settings pages, a now-playing column with queue and history, and a player bar. Everything it lists comes from your Spotify account.
 
-Version 0.2.1 adds immediate play/pause feedback, serialized playback toggles and protection against stale Spotify responses. The library stays cached during progress updates, artwork decoding runs in the background, and navigation animates for 180 ms. The playback dock shows the current device and connection state. Click the current track to pause or resume, and use the persistent search field with category filters to find music.
+Right click, or the three dots, opens a menu on tracks, playlists and albums. Windows media controls work: media keys, the volume flyout and the lock screen. Space toggles playback, Ctrl+Left/Right changes track, Ctrl+K focuses search, Alt+Left goes back and Esc closes menus and dialogs. Appearance settings offer two themes, three accent colors, compact rows and reduced motion. See [DESIGN.md](DESIGN.md).
 
 ## Build on Windows
 

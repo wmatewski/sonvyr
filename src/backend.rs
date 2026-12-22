@@ -1,4 +1,5 @@
 use crate::session_store;
+#[cfg(not(test))]
 use directories::ProjectDirs;
 use rspotify::{
     AuthCodePkceSpotify, Credentials, OAuth,
@@ -27,21 +28,46 @@ pub struct Settings {
     pub normalization: bool,
     pub check_updates: bool,
     pub animations: bool,
+    pub theme: String,
+    pub device_name: String,
+    pub autostart_player: bool,
+    /// WASAPI endpoint for Soloist; empty follows the Windows default.
+    pub audio_device: String,
+    pub exclusive_audio: bool,
+    /// Revision of the visual design the preferences were saved with.
+    pub design: u32,
 }
+
+pub const DEVICE_NAME: &str = "Sonvyr Desktop";
+const DESIGN: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             compact: false,
             local_fallback: true,
-            accent: "mint".into(),
+            accent: "lavender".into(),
             normalization: false,
             check_updates: true,
             animations: true,
+            theme: "midnight".into(),
+            device_name: DEVICE_NAME.into(),
+            autostart_player: false,
+            audio_device: String::new(),
+            exclusive_audio: false,
+            design: DESIGN,
         }
     }
 }
 
+/// Tests sign out and save preferences, so they get a throwaway folder instead
+/// of the user's session and settings.
+#[cfg(test)]
+pub fn data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("sonvyr-tests-{}", std::process::id()))
+}
+
+#[cfg(not(test))]
 pub fn data_dir() -> PathBuf {
     ProjectDirs::from("io", "Sonvyr", "Sonvyr")
         .map(|p| p.data_local_dir().to_path_buf())
@@ -51,8 +77,20 @@ pub fn data_dir() -> PathBuf {
 pub fn settings() -> Settings {
     std::fs::read(data_dir().join("settings.json"))
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|b| parse_settings(&b))
         .unwrap_or_default()
+}
+
+fn parse_settings(bytes: &[u8]) -> Option<Settings> {
+    let saved: Value = serde_json::from_slice(bytes).ok()?;
+    let design = saved["design"].as_u64().unwrap_or(1);
+    let mut settings: Settings = serde_json::from_value(saved).ok()?;
+    if design < u64::from(DESIGN) {
+        // The old mint palette belonged to the previous design.
+        settings.accent = "lavender".into();
+        settings.design = DESIGN;
+    }
+    Some(settings)
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
@@ -131,24 +169,7 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
             .map_err(|e| format!("Spotify authorization failed: {e}")),
         None => Err("Logowanie zostało anulowane w Spotify.".into()),
     };
-    let (title, description, color) = if token_result.is_ok() {
-        (
-            "Logowanie zakończone",
-            "Twoje konto jest połączone. Możesz zamknąć tę kartę i wrócić do Sonvyr.",
-            "#8cf5cb",
-        )
-    } else {
-        (
-            "Nie udało się zalogować",
-            "Wróć do Sonvyr i spróbuj ponownie.",
-            "#ffacb7",
-        )
-    };
-    let html = format!(
-        r#"<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sonvyr</title><style>
-    *{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at 30% 10%,#244a45,#101321 65%);color:#f2f5fc;font:16px/1.6 system-ui,sans-serif}}main{{max-width:480px;margin:24px;padding:38px;border:1px solid #33434b;border-radius:26px;background:#171e2b;box-shadow:0 24px 80px #080b14aa}}small{{color:#8cf5cb;letter-spacing:.22em;font-weight:700}}h1{{line-height:1.15;font-size:30px;margin:24px 0 12px}}p{{color:#aebbd0}}i{{display:grid;place-items:center;width:48px;height:48px;border-radius:16px;background:{color};color:#10251f;font-style:normal;font-size:25px;margin-top:24px}}button{{border:0;border-radius:12px;padding:12px 20px;background:#8cf5cb;color:#10251f;font-weight:700;cursor:pointer;margin-top:12px}}</style>
-    <main><small>◈ SONVYR</small><i>●</i><h1>{title}</h1><p>{description}</p><button onclick="window.close()">Zamknij kartę</button></main></html>"#
-    );
+    let html = callback_page(token_result.is_ok());
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         html.len(),
@@ -163,6 +184,30 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
         let _ = session_store::save(token);
     }
     Ok(client)
+}
+
+/// The page the browser shows after Spotify hands the sign-in back.
+fn callback_page(success: bool) -> String {
+    let (title, description, color, mark) = if success {
+        (
+            "Konto połączone",
+            "Twoja muzyka, playlisty i kolejka czekają już w Sonvyr.",
+            "#8cf5cb",
+            "M28 47l12 12 25-26",
+        )
+    } else {
+        (
+            "Nie udało się zalogować",
+            "Wróć do Sonvyr i spróbuj jeszcze raz.",
+            "#ffacb7",
+            "M32 32l28 28M60 32L32 60",
+        )
+    };
+    include_str!("../assets/callback.html")
+        .replace("{{title}}", title)
+        .replace("{{description}}", description)
+        .replace("{{color}}", color)
+        .replace("{{mark}}", mark)
 }
 
 pub async fn restore(id: String) -> Option<AuthCodePkceSpotify> {
@@ -184,8 +229,8 @@ pub async fn restore(id: String) -> Option<AuthCodePkceSpotify> {
         oauth,
         config,
     );
+    // Keep the saved session on failure: being offline must not sign the user out.
     if client.auto_reauth().await.is_err() {
-        session_store::clear();
         return None;
     }
     session_store::activate();
@@ -281,6 +326,20 @@ pub fn duration(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn callback_page_is_filled_in() {
+        for success in [true, false] {
+            assert!(!callback_page(success).contains("{{"));
+        }
+    }
+    #[test]
+    fn older_preferences_move_to_the_new_palette() {
+        let old = parse_settings(br#"{"accent":"mint","compact":true}"#).unwrap();
+        assert_eq!(old.accent, "lavender");
+        assert!(old.compact);
+        let chosen = parse_settings(br#"{"accent":"mint","design":2}"#).unwrap();
+        assert_eq!(chosen.accent, "mint");
+    }
     #[test]
     fn durations() {
         assert_eq!(duration(0), "0:00");

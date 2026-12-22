@@ -69,7 +69,7 @@ pub fn status() -> String {
     let mut player = PLAYER.lock().unwrap();
     if let Some(child) = player.as_mut() {
         if matches!(child.try_wait(), Ok(None)) {
-            return "Soloist działa · Sonvyr Desktop".into();
+            return format!("Soloist działa · {}", settings().device_name);
         }
         player.take();
     }
@@ -177,18 +177,22 @@ pub async fn start() -> Result<(), String> {
     }
     if !executable().exists() || !root().join("configured").exists() {
         return Err(
-            "Otwórz Ustawienia → Odtwarzanie, zainstaluj Soloist i zapisz własny klucz API.".into(),
+            "Otwórz Ustawienia → Soloist, zainstaluj Soloist i zapisz własny klucz API.".into(),
         );
     }
     let generation = GENERATION.load(Ordering::SeqCst);
-    let mut child = command()
-        .args([
-            "--device-name",
-            "Sonvyr Desktop",
-            "--integrator-name",
-            "Sonvyr",
-            "--data-dir",
-        ])
+    let preferences = settings();
+    let mut soloist = command();
+    if !preferences.audio_device.is_empty() {
+        soloist.args(["--audio-device", &preferences.audio_device]);
+    }
+    if preferences.exclusive_audio {
+        soloist.arg("--exclusive");
+    }
+    let mut child = soloist
+        .arg("--device-name")
+        .arg(&preferences.device_name)
+        .args(["--integrator-name", "Sonvyr", "--data-dir"])
         .arg(state())
         .arg("--cache-dir")
         .arg(root().join("cache"))
@@ -198,7 +202,7 @@ pub async fn start() -> Result<(), String> {
             "--ws",
             "127.0.0.1:0",
             "--volume-normalization",
-            if settings().normalization {
+            if preferences.normalization {
                 "normal"
             } else {
                 "off"
@@ -222,8 +226,102 @@ pub async fn start() -> Result<(), String> {
     Ok(())
 }
 
+/// A Windows playback device that Soloist can be pointed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+}
+
+impl std::fmt::Display for Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// Active playback devices, read from the Windows audio registry.
+pub fn audio_outputs() -> Vec<Output> {
+    let mut query = std::process::Command::new("reg");
+    query.args([
+        "query",
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "/s",
+    ]);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut query, 0x08000000);
+    query.output().map_or_else(
+        |_| Vec::new(),
+        |out| parse_outputs(&String::from_utf8_lossy(&out.stdout)),
+    )
+}
+
+fn parse_outputs(listing: &str) -> Vec<Output> {
+    #[derive(Default)]
+    struct Device {
+        active: bool,
+        kind: String,
+        maker: String,
+    }
+    let mut devices = std::collections::BTreeMap::<String, Device>::new();
+    let mut key = "";
+    for line in listing.lines() {
+        if line.starts_with("HKEY") {
+            key = line;
+            continue;
+        }
+        let Some(rest) = key.split_once(r"\Audio\Render\").map(|(_, rest)| rest) else {
+            continue;
+        };
+        let (guid, section) = rest.split_once('\\').unwrap_or((rest, ""));
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(_type)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let value = fields.collect::<Vec<_>>().join(" ");
+        let device = devices.entry(guid.to_string()).or_default();
+        match (section, name) {
+            ("", "DeviceState") => {
+                device.active = u32::from_str_radix(value.trim_start_matches("0x"), 16)
+                    .is_ok_and(|state| state & 0xF == 1);
+            }
+            ("Properties", "{a45c254e-df1c-4efd-8020-67d146a850e0},2") => device.kind = value,
+            ("Properties", "{b3f8fa53-0004-438e-9003-51a46e139bfc},6") => device.maker = value,
+            _ => {}
+        }
+    }
+    devices
+        .into_iter()
+        .filter(|(_, device)| device.active && !device.kind.is_empty())
+        .map(|(guid, device)| Output {
+            id: format!("{{0.0.0.00000000}}.{guid}"),
+            name: if device.maker.is_empty() {
+                device.kind
+            } else {
+                format!("{} ({})", device.kind, device.maker)
+            },
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lists_only_active_outputs() {
+        let listing = r"HKEY_LOCAL_MACHINE\S\MMDevices\Audio\Render\{a}
+    DeviceState    REG_DWORD    0x1
+HKEY_LOCAL_MACHINE\S\MMDevices\Audio\Render\{a}\Properties
+    {a45c254e-df1c-4efd-8020-67d146a850e0},2    REG_SZ    Speakers
+    {b3f8fa53-0004-438e-9003-51a46e139bfc},6    REG_SZ    Realtek(R) Audio
+HKEY_LOCAL_MACHINE\S\MMDevices\Audio\Render\{b}
+    DeviceState    REG_DWORD    0x4
+HKEY_LOCAL_MACHINE\S\MMDevices\Audio\Render\{b}\Properties
+    {a45c254e-df1c-4efd-8020-67d146a850e0},2    REG_SZ    Headphones";
+        let outputs = super::parse_outputs(listing);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].id, "{0.0.0.00000000}.{a}");
+        assert_eq!(outputs[0].name, "Speakers (Realtek(R) Audio)");
+    }
+
     #[tokio::test]
     async fn rejects_invalid_keys_before_launching() {
         for key in ["", "contains space", "line\nbreak", "żółw"] {
