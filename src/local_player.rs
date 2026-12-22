@@ -28,6 +28,26 @@ fn executable() -> PathBuf {
 fn state() -> PathBuf {
     root().join("data")
 }
+pub fn endpoint() -> Option<String> {
+    let address = std::fs::read_to_string(state().join("ws.addr")).ok()?;
+    let port = std::fs::read_to_string(state().join("ws.port"))
+        .ok()?
+        .trim()
+        .parse::<u16>()
+        .ok()?;
+    // The local API must stay on loopback; never follow an arbitrary file URL.
+    if port == 0 || !matches!(address.trim(), "127.0.0.1" | "::1") {
+        return None;
+    }
+    Some(format!(
+        "ws://{}:{port}",
+        if address.trim() == "::1" {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        }
+    ))
+}
 fn command() -> Command {
     let mut command = Command::new(executable());
     #[cfg(windows)]

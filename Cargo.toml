@@ -1,6 +1,6 @@
 [package]
 name = "sonvyr"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "An independent native desktop music companion for Spotify"
@@ -20,6 +20,9 @@ sha2 = "0.11"
 semver = "1"
 directories = "6"
 rand = "0.10"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
+souvlaki = "0.8.3"
 
 [build-dependencies]
 winresource = "0.1"
