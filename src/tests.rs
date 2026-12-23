@@ -80,8 +80,20 @@ fn external_pause_stops_progress_and_empty_playback_clears_track() {
     assert!(!app.playing);
     assert!(app.playback_anchor.is_none());
     let _ = app.update(Message::PlaybackPolled(0, Ok(Value::Null)));
-    assert!(app.current.is_none());
-    assert_eq!(app.repeat, "off");
+    // An empty player keeps the last track on screen, ready to continue.
+    assert!(app.current.is_some());
+    assert!(app.detached && !app.playing);
+}
+
+#[test]
+fn playing_a_detached_track_continues_it_instead_of_resuming_a_device() {
+    let mut app = connected();
+    let _ = app.update(Message::PlaybackPolled(0, Ok(Value::Null)));
+    let position = app.progress;
+    let _ = app.update(Message::Toggle);
+    assert!(app.play_pending && app.playing && app.loading.is_some());
+    assert!(!app.transport.pending());
+    assert_eq!(app.progress, position);
 }
 
 #[test]
@@ -210,6 +222,20 @@ fn builds(app: &mut App) {
             let _ = app.update(Message::Go(page));
             let _ = app.view();
         }
+        // The lyrics page with words to show, not only while it waits.
+        let _ = app.update(Message::Go(Page::Lyrics));
+        if let Some(uri) = app.words.as_ref().map(|words| words.uri.clone()) {
+            let found = lyrics::Lyrics {
+                lines: vec![lyrics::Line {
+                    at: 0,
+                    text: "Zażółć gęślą jaźń ".repeat(8),
+                }],
+                synced: true,
+                source: "test",
+            };
+            let _ = app.update(Message::LyricsLoaded(uri, Ok(Some(found))));
+        }
+        let _ = app.view();
     }
 }
 
@@ -269,4 +295,166 @@ fn back_returns_to_the_previous_page() {
     let _ = app.update(Message::Back);
     assert_eq!(app.page, Page::Home);
     assert!(app.history.is_empty());
+}
+
+#[test]
+fn a_track_removed_from_the_queue_is_skipped_when_its_turn_comes() {
+    let mut app = connected();
+    app.queue = vec![Item {
+        uri: "spotify:track:two".into(),
+        queued: true,
+        ..Default::default()
+    }];
+    let _ = app.update(Message::Dequeue("spotify:track:two".into()));
+    assert!(app.queue.is_empty());
+    let mut next = snapshot(true);
+    next["item"]["uri"] = json!("spotify:track:two");
+    let _ = app.update(Message::Response("playback".into(), Ok(next)));
+    assert!(app.skipped.is_empty());
+    assert!(app.loading.is_some(), "the next track was asked for");
+}
+
+#[test]
+fn an_expired_session_returns_to_signing_in() {
+    let mut app = connected();
+    let _ = app.update(Message::Response(
+        "recent".into(),
+        Err(backend::SIGNED_OUT.into()),
+    ));
+    assert!(!app.signed_in());
+    assert_eq!(app.modal, Some(Modal::Connect));
+}
+
+#[test]
+fn an_offline_error_keeps_the_user_signed_in() {
+    let mut app = connected();
+    let _ = app.update(Message::Response(
+        "recent".into(),
+        Err("Nie można połączyć się ze Spotify".into()),
+    ));
+    assert!(app.signed_in());
+}
+
+#[test]
+fn the_list_being_played_is_recognised() {
+    let mut app = connected();
+    app.context = "spotify:user:someone:playlist:abc".into();
+    assert!(app.plays("spotify:playlist:abc"));
+    assert!(!app.plays("spotify:playlist:other"));
+    app.context = LIKED.into();
+    let _ = app.update(Message::Response("playback".into(), Ok(snapshot(true))));
+    assert!(app.plays(LIKED));
+}
+
+#[test]
+fn a_restored_track_keeps_its_position_until_played() {
+    let mut app = connected();
+    app.playing = false;
+    app.playback_anchor = None;
+    app.detached = true;
+    app.progress = 90_000;
+    let mut paused = snapshot(false);
+    paused["progress_ms"] = json!(0);
+    let _ = app.update(Message::Response("playback".into(), Ok(paused)));
+    assert_eq!(app.progress, 90_000);
+    assert!(app.detached);
+}
+
+#[test]
+fn a_resumed_track_that_starts_over_is_moved_back() {
+    let mut app = connected();
+    app.resume_at = Some(("spotify:track:one".into(), 90_000));
+    let _ = app.update(Message::Response("playback".into(), Ok(snapshot(true))));
+    assert_eq!(app.progress, 90_000);
+}
+
+#[test]
+fn playlists_made_by_spotify_are_kept_and_can_be_removed() {
+    let mut app = App::default();
+    app.client = Some(AuthCodePkceSpotify::default());
+    let _ = app.update(Message::Response(
+        "recent".into(),
+        Ok(json!({"items":[
+            {"track":{"name":"A","uri":"spotify:track:a"},"context":{"uri":"spotify:playlist:37i9dQZEVXcTest"}},
+            {"track":{"name":"B","uri":"spotify:track:b"},"context":{"uri":"spotify:playlist:someoneElses"}}
+        ]})),
+    ));
+    assert_eq!(app.mix_pending.len(), 1);
+    let mix = Item {
+        name: "Discover Weekly".into(),
+        id: "37i9dQZEVXcTest".into(),
+        uri: "spotify:playlist:37i9dQZEVXcTest".into(),
+        ..Default::default()
+    };
+    let resolved = Message::MixResolved(mix.id.clone(), false, Ok(mix.clone()));
+    let _ = app.update(resolved.clone());
+    assert!(app.mixes.contains(&mix.id) && app.mix_pending.is_empty());
+    let _ = app.update(Message::RemoveMix(mix.id.clone()));
+    let _ = app.update(resolved);
+    assert!(
+        !app.mixes.contains(&mix.id),
+        "history must not bring it back"
+    );
+    let _ = app.update(Message::MixResolved(mix.id.clone(), true, Ok(mix.clone())));
+    assert!(app.mixes.contains(&mix.id));
+    assert_eq!(app.page, Page::Playlist(mix.id.clone(), mix.name.clone()));
+    let _ = app.update(Message::MixTracks("another".into(), Err("late".into())));
+    assert!(app.notice.is_empty());
+    let _ = app.update(Message::MixTracks(
+        mix.id.clone(),
+        Ok(json!({"items":[{"name":"A","uri":"spotify:track:a"}]})),
+    ));
+    assert_eq!(app.playlist_tracks.len(), 1);
+    let _ = app.update(Message::Logout);
+    assert!(app.mixes.list.is_empty());
+}
+
+#[test]
+fn lyrics_follow_the_track_and_a_line_seeks_to_its_time() {
+    let mut app = connected();
+    let _ = app.update(Message::Go(Page::Lyrics));
+    let uri = app.words.as_ref().unwrap().uri.clone();
+    assert_eq!(uri, "spotify:track:one");
+    let line = |at, text: &str| lyrics::Line {
+        at,
+        text: text.into(),
+    };
+    let found = lyrics::Lyrics {
+        lines: vec![line(1_000, "a"), line(60_000, "b")],
+        synced: true,
+        source: "test",
+    };
+    let _ = app.update(Message::LyricsLoaded(
+        "spotify:track:other".into(),
+        Ok(None),
+    ));
+    assert!(app.words.as_ref().unwrap().result.is_none());
+    let _ = app.update(Message::LyricsLoaded(uri, Ok(Some(found))));
+    assert_eq!(app.words.as_ref().unwrap().line, Some(0));
+    let _ = app.update(Message::SeekTo(60_000));
+    assert_eq!(app.progress, 60_000);
+    assert_eq!(app.words.as_ref().unwrap().line, Some(1));
+    assert!(!app.lyrics_adrift());
+    // Scrolling by hand stops the page from following until asked to again.
+    app.stop_following();
+    assert!(app.lyrics_adrift());
+    let _ = app.update(Message::Scrolled(500.0));
+    let _ = app.update(Message::SyncLyrics);
+    assert!(!app.lyrics_adrift());
+    assert!(app.words.as_ref().unwrap().glide.is_some());
+    let _ = app.update(Message::ToggleLyrics);
+    assert!(app.page == Page::Home);
+}
+
+#[test]
+fn a_glide_starts_and_ends_where_asked() {
+    let since = Instant::now();
+    let glide = Glide {
+        from: 100.0,
+        to: 300.0,
+        since,
+    };
+    assert_eq!(glide.at(since), 100.0);
+    assert_eq!(glide.at(since + Glide::TIME / 2), 200.0);
+    assert_eq!(glide.at(since + Glide::TIME * 2), 300.0);
 }

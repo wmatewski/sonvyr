@@ -1,7 +1,52 @@
 //! Spotify items as the interface shows them.
 use serde_json::Value;
 
+/// A Spotify Connect device.
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    /// Spotify's device type, such as `Computer` or `Smartphone`.
+    pub kind: String,
+    pub active: bool,
+}
+
+impl Device {
+    pub fn icon(&self) -> &'static str {
+        match self.kind.to_ascii_lowercase().as_str() {
+            "computer" => "computer",
+            "smartphone" => "smartphone",
+            "tablet" => "tablet",
+            "speaker" | "avr" | "audiodongle" => "speaker",
+            "tv" | "stb" | "castvideo" => "tv",
+            "automobile" => "car",
+            "castaudio" => "cast",
+            _ => "devices",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.icon() {
+            "computer" => "Komputer",
+            "smartphone" => "Telefon",
+            "tablet" => "Tablet",
+            "speaker" => "Głośnik",
+            "tv" => "Telewizor",
+            "car" => "Samochód",
+            "cast" => "Cast",
+            _ => "Urządzenie",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Item {
     pub name: String,
     pub subtitle: String,
@@ -13,6 +58,9 @@ pub struct Item {
     pub artist_id: String,
     pub artist: String,
     pub duration: u64,
+    pub artists: Vec<Artist>,
+    /// Added to the queue by hand, not just next in the playlist.
+    pub queued: bool,
 }
 
 impl Item {
@@ -71,6 +119,17 @@ pub fn parse_item(v: &Value) -> Item {
         artist_id: string(&v["artists"][0], "id"),
         artist: string(&v["artists"][0], "name"),
         duration: v["duration_ms"].as_u64().unwrap_or(0),
+        artists: v["artists"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|artist| Artist {
+                id: string(artist, "id"),
+                name: string(artist, "name"),
+            })
+            .filter(|artist| !artist.id.is_empty() && !artist.name.is_empty())
+            .collect(),
+        queued: v["queued"].as_bool() == Some(true),
     }
 }
 

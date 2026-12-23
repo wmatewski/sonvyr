@@ -3,11 +3,16 @@
 mod backend;
 mod icons;
 mod local_player;
+mod lyrics;
 mod media;
 mod menu;
+mod mixes;
 mod model;
 mod playback;
+mod private;
+mod resume;
 mod session_store;
+mod soloist_events;
 mod theme;
 mod ui;
 mod updater;
@@ -19,7 +24,7 @@ use iced::{
     widget::{image, operation, scrollable},
     window,
 };
-use model::{Item, items, parse_item, string};
+use model::{Device, Item, items, parse_item, string};
 use rspotify::AuthCodePkceSpotify;
 use serde_json::{Value, json};
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
@@ -30,9 +35,14 @@ use std::{
 };
 
 const SEARCH_ID: &str = "search";
+/// Stands for the liked songs as the list being played.
+const LIKED: &str = "sonvyr:liked";
 const MAIN_ID: &str = "main";
 /// How long to wait for Spotify to report a requested track as playing.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
+/// After this long, any newly sounding track counts: Spotify sometimes plays a
+/// regional copy of the requested one under another address.
+const LOAD_SETTLE: Duration = Duration::from_millis(2500);
 
 /// Last pointer position, kept outside the app so that moving the mouse does
 /// not redraw it. Menus open here.
@@ -57,17 +67,15 @@ enum Page {
     Playlist(String, String),
     Album(String, String),
     Artist(String, String),
+    Lyrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    Account,
-    Soloist,
-    Playback,
-    Connect,
     Appearance,
-    Updates,
-    Privacy,
+    Playback,
+    Device,
+    Account,
     About,
 }
 
@@ -86,6 +94,7 @@ enum Modal {
     Key,
     NewPlaylist,
     DeviceName,
+    AddMix,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,7 +124,9 @@ impl Loading {
         }
         match &self.expect {
             Some(expect) => {
-                uri == Some(expect) || state["item"]["linked_from"]["uri"].as_str() == Some(expect)
+                uri == Some(expect)
+                    || state["item"]["linked_from"]["uri"].as_str() == Some(expect)
+                    || (self.since.elapsed() > LOAD_SETTLE && uri != self.previous.as_deref())
             }
             None => uri != self.previous.as_deref() || progress < self.previous_progress,
         }
@@ -134,6 +145,7 @@ enum Pref {
     Autostart(bool),
     AudioDevice(String),
     Exclusive(bool),
+    ResumeLast(bool),
 }
 
 #[derive(Clone)]
@@ -165,6 +177,7 @@ enum Message {
     CommitSeek,
     Volume(f32),
     CommitVolume,
+    Mute,
     Shuffle,
     Repeat,
     Like(Item),
@@ -212,6 +225,69 @@ enum Message {
     UpdateChecked(Result<Option<String>, String>),
     Install,
     Installed(Result<(), String>),
+    Outputs(Vec<local_player::Output>),
+    Dequeue(String),
+    MixLink(String),
+    AddMix,
+    /// The flag says that the user asked for this playlist by its link.
+    MixResolved(String, bool, Result<Item, String>),
+    RemoveMix(String),
+    /// Ids of Spotify's playlists saved in the library.
+    SavedMixes(Result<Vec<String>, String>),
+    MixTracks(String, Result<Value, String>),
+    LyricsLoaded(String, Result<Option<lyrics::Lyrics>, String>),
+    LyricsRetry,
+    ToggleLyrics,
+    SeekTo(u64),
+    Scrolled(f32),
+    Wheel,
+    Pressed,
+    SyncLyrics,
+}
+
+/// The words of one track, and how far the page has followed them.
+struct Words {
+    uri: String,
+    /// `None` while they are being fetched.
+    result: Option<Result<Option<lyrics::Lyrics>, String>>,
+    /// The sung line.
+    line: Option<usize>,
+    /// When the sung line last changed, for fading between lines.
+    changed: Instant,
+    /// The page scrolls along; scrolling by hand stops that.
+    following: bool,
+    /// The page has to be brought to the sung line.
+    moving: bool,
+    glide: Option<Glide>,
+}
+
+/// An eased scroll from one position to another.
+#[derive(Debug, Clone, Copy)]
+struct Glide {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl Glide {
+    const TIME: Duration = Duration::from_millis(650);
+
+    fn at(&self, now: Instant) -> f32 {
+        let t = (now.saturating_duration_since(self.since).as_secs_f32()
+            / Self::TIME.as_secs_f32())
+        .min(1.0);
+        // Slow at both ends.
+        let eased = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        };
+        self.from + (self.to - self.from) * eased
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= Self::TIME
+    }
 }
 
 struct App {
@@ -225,12 +301,38 @@ struct App {
     query_version: u64,
     saved: Vec<Item>,
     playlists: Vec<Item>,
+    /// Playlists made by Spotify, which the library listing leaves out.
+    mixes: mixes::Mixes,
+    mix_pending: HashSet<String>,
+    mix_link: String,
     albums: Vec<Item>,
     recent: Vec<Item>,
     results: Vec<Item>,
     playlist_tracks: Vec<Item>,
     queue: Vec<Item>,
-    devices: Vec<Item>,
+    /// Tracks taken out of the queue. Spotify cannot remove them, so they are
+    /// hidden and skipped when their turn comes.
+    skipped: Vec<String>,
+    artist_top: Vec<Item>,
+    artist_art: String,
+    /// The volume was changed while no device held the track.
+    volume_unsent: bool,
+    /// The position a resumed track has to start from.
+    resume_at: Option<(String, u64)>,
+    devices: Vec<Device>,
+    /// The playlist or album the current track plays from.
+    context: String,
+    /// The shown track is not loaded on any device; playing it starts it anew.
+    detached: bool,
+    saved_at: Instant,
+    queue_at: Instant,
+    /// Soloist should be running, so it is restarted if it exits.
+    player_wanted: bool,
+    player_restarted: Instant,
+    /// Continue the current track once Soloist has restarted.
+    resume_after_restart: bool,
+    muted_volume: f32,
+    device_kind: String,
     next_pages: HashMap<String, String>,
     liked: HashSet<String>,
     art: HashMap<String, image::Handle>,
@@ -281,6 +383,9 @@ struct App {
     media: Option<media::Media>,
     modal: Option<Modal>,
     hover: Option<String>,
+    words: Option<Words>,
+    /// How far the main panel is scrolled.
+    main_scroll: f32,
     window: Size,
     phase: f32,
     playback_anchor: Option<(Instant, u64)>,
@@ -301,19 +406,36 @@ impl Default for App {
             page: Page::Home,
             client: None,
             preferences: backend::settings(),
-            settings_tab: SettingsTab::Account,
+            settings_tab: SettingsTab::Appearance,
             filter: Filter::All,
-            search_kind: "track",
+            search_kind: "all",
             query: String::new(),
             query_version: 0,
             saved: vec![],
             playlists: vec![],
+            mixes: Default::default(),
+            mix_pending: HashSet::new(),
+            mix_link: String::new(),
             albums: vec![],
             recent: vec![],
             results: vec![],
             playlist_tracks: vec![],
             queue: vec![],
+            skipped: vec![],
+            artist_top: vec![],
+            artist_art: String::new(),
+            volume_unsent: false,
+            resume_at: None,
             devices: vec![],
+            context: String::new(),
+            detached: false,
+            saved_at: now,
+            queue_at: now,
+            player_wanted: false,
+            player_restarted: now,
+            resume_after_restart: false,
+            muted_volume: 0.7,
+            device_kind: String::new(),
             next_pages: HashMap::new(),
             liked: HashSet::new(),
             art: HashMap::new(),
@@ -360,6 +482,8 @@ impl Default for App {
             media: None,
             modal: None,
             hover: None,
+            words: None,
+            main_scroll: 0.0,
             window: Size::new(1280.0, 820.0),
             phase: 0.0,
             playback_anchor: None,
@@ -394,13 +518,15 @@ fn main() -> iced::Result {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
 
+    std::thread::spawn(media::register_identity);
+
     #[cfg(windows)]
     unsafe {
         #[link(name = "shell32")]
         unsafe extern "system" {
             fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
         }
-        let id: Vec<u16> = "Sonvyr.Desktop".encode_utf16().chain(Some(0)).collect();
+        let id: Vec<u16> = media::APP_ID.encode_utf16().chain(Some(0)).collect();
         SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
     }
     iced::application(App::boot, App::update, App::view)
@@ -412,10 +538,10 @@ fn main() -> iced::Result {
             iced::Theme::custom(
                 "Sonvyr",
                 iced::theme::Palette {
-                    background: theme::BASE,
+                    background: theme::palette().base,
                     text: theme::TEXT,
                     primary: app.accent(),
-                    success: theme::MINT,
+                    success: theme::accent("mint"),
                     warning: theme::rgba(240, 196, 110, 255),
                     danger: theme::rgba(245, 122, 122, 255),
                 },
@@ -465,11 +591,19 @@ fn native_handle(window: &dyn window::Window) -> Option<isize> {
 impl App {
     fn boot() -> (Self, Task<Message>) {
         let mut app = App::default();
-        app.backdrop = Some(visuals::backdrop(app.preferences.theme == "plum"));
+        app.volume = app.preferences.volume;
+        app.apply_theme();
+        app.panel_open = app.preferences.show_panel;
+        app.panel_anim = tween(app.panel_open, 260);
         app.restoring = backend::data_dir().join("session.bin").is_file();
+        let cover = if app.restoring {
+            app.restore_last()
+        } else {
+            Task::none()
+        };
         if std::env::args().any(|arg| arg == "--setup-soloist") {
             app.page = Page::Settings;
-            app.settings_tab = SettingsTab::Soloist;
+            app.settings_tab = SettingsTab::Device;
         }
         let restore = Task::perform(
             backend::restore(backend::CLIENT_ID.into()),
@@ -480,13 +614,13 @@ impl App {
         } else {
             Task::none()
         };
-        let player = if app.preferences.autostart_player {
+        let player = if app.preferences.autostart_player && local_player::ready() {
             app.local_starting = true;
             Task::perform(local_player::start(), Message::LocalReady)
         } else {
             Task::none()
         };
-        (app, Task::batch([restore, update, player]))
+        (app, Task::batch([restore, update, player, cover]))
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
@@ -521,6 +655,10 @@ impl App {
                 iced::Event::Mouse(Mouse::ButtonPressed(Button::Back)) => {
                     return Some(Message::Back);
                 }
+                iced::Event::Mouse(Mouse::ButtonPressed(Button::Left)) => {
+                    return Some(Message::Pressed);
+                }
+                iced::Event::Mouse(Mouse::WheelScrolled { .. }) => return Some(Message::Wheel),
                 iced::Event::Keyboard(Key::KeyPressed { key, modifiers, .. }) => (key, modifiers),
                 _ => return None,
             };
@@ -552,7 +690,11 @@ impl App {
     /// Whether something on screen is still moving.
     fn animating(&self) -> bool {
         let now = self.now;
-        self.loading.is_some()
+        self.words
+            .as_ref()
+            .is_some_and(|words| words.glide.is_some() || words.changed.elapsed() < Glide::TIME)
+            && self.page == Page::Lyrics
+            || self.loading.is_some()
             || self.play_pending
             || self.restoring
             || self.detail_loading
@@ -591,11 +733,15 @@ impl App {
     fn clear_library(&mut self) {
         self.saved.clear();
         self.playlists.clear();
+        self.mixes = Default::default();
+        self.mix_pending.clear();
         self.albums.clear();
         self.recent.clear();
         self.results.clear();
         self.playlist_tracks.clear();
         self.queue.clear();
+        self.skipped.clear();
+        self.artist_top.clear();
         self.devices.clear();
         self.next_pages.clear();
         self.liked.clear();
@@ -607,6 +753,8 @@ impl App {
         self.playing = false;
         self.progress = 0;
         self.playback_anchor = None;
+        self.context.clear();
+        self.detached = false;
     }
 
     /// Every control that needs Spotify offers to connect the account instead.
@@ -652,13 +800,110 @@ impl App {
         }
     }
 
+    fn apply_theme(&mut self) {
+        theme::set(&self.preferences.theme, &self.preferences.accent);
+        self.backdrop = theme::palette()
+            .glass
+            .then(|| visuals::backdrop(self.preferences.theme == "plum"));
+    }
+
     /// Settings that Soloist only reads at launch apply by restarting it.
-    fn restart_player(&mut self) -> Task<Message> {
-        if !local_player::status().starts_with("Soloist działa") {
+    /// `name` is the device name the running player was started with.
+    fn restart_player(&mut self, name: &str) -> Task<Message> {
+        if !local_player::running() || self.local_starting {
             return Task::none();
         }
-        local_player::stop();
-        self.handle(Message::Local)
+        if self.device_name == name {
+            self.resume_after_restart = self.playing;
+            self.set_playing(false);
+            self.loading = None;
+            self.detached = true;
+            self.persist();
+        }
+        self.local_starting = true;
+        self.player_restarted = Instant::now();
+        self.notice = "Przełączanie odtwarzacza…".into();
+        Task::perform(local_player::restart(), Message::LocalReady)
+    }
+
+    /// Shows the track from the previous launch, paused.
+    fn restore_last(&mut self) -> Task<Message> {
+        if !self.preferences.resume_last {
+            return Task::none();
+        }
+        let Some(last) = resume::load() else {
+            return Task::none();
+        };
+        self.progress = last.progress;
+        self.context = last.context;
+        self.playing = false;
+        self.playback_anchor = None;
+        self.detached = true;
+        self.current = Some(last.item.clone());
+        self.fetch_art(&[last.item])
+    }
+
+    fn last(&self) -> Option<resume::Last> {
+        let item = self.current.clone().filter(Item::is_track)?;
+        Some(resume::Last {
+            item,
+            progress: self.progress,
+            context: self.context.clone(),
+            volume: self.volume,
+        })
+    }
+
+    fn persist(&mut self) {
+        self.saved_at = Instant::now();
+        if self.preferences.resume_last
+            && self.signed_in()
+            && let Some(last) = self.last()
+        {
+            resume::save(&last);
+        }
+    }
+
+    /// Continues the shown track from its position, on the active device or,
+    /// with `local`, on Sonvyr's own player.
+    fn resume_playback(&mut self, local: bool) -> Task<Message> {
+        if self.play_pending {
+            return Task::none();
+        }
+        let (Some(client), Some(last)) = (self.client.clone(), self.last()) else {
+            return Task::none();
+        };
+        self.invalidate_playback();
+        self.transport.reset();
+        self.start_loading(Some(last.item.uri.clone()));
+        self.resume_at = Some((last.item.uri.clone(), last.progress));
+        self.playing = true;
+        self.detached = false;
+        self.play_pending = true;
+        let body = last.request();
+        if local {
+            Task::perform(
+                playback::start_local(client, body),
+                Message::PlaybackStarted,
+            )
+        } else {
+            Task::perform(
+                playback::start(client, body, self.preferences.local_fallback),
+                Message::PlaybackStarted,
+            )
+        }
+    }
+
+    /// Makes the freshly started player Spotify's active device, so that the
+    /// first track does not have to wait for that.
+    fn warm_up(&self) -> Task<Message> {
+        let Some(client) = self.client.clone() else {
+            return Task::none();
+        };
+        let name = self.preferences.device_name.clone();
+        Task::perform(
+            async move { playback::claim(client, name).await },
+            |result| Message::Response("warmed".into(), result),
+        )
     }
 
     /// Asks Spotify which of the listed tracks are in the library.
@@ -769,7 +1014,18 @@ impl App {
         )
     }
     fn refresh(&mut self) -> Task<Message> {
+        // Spotify changes the covers of its playlists, so they are asked again.
+        let known: Vec<String> = self.mixes.list.iter().map(|mix| mix.id.clone()).collect();
+        let mixes = Task::batch(known.into_iter().map(|id| self.fetch_mix(id, false)));
+        let covers = self.fetch_art(&self.mixes.list.clone());
+        let saved = match self.client.clone() {
+            Some(client) => Task::perform(private::playlists(client), Message::SavedMixes),
+            None => Task::none(),
+        };
         Task::batch([
+            saved,
+            mixes,
+            covers,
             self.get("profile", "/me"),
             self.get("saved", "/me/tracks?limit=50"),
             self.get("playlists", "/me/playlists?limit=50"),
@@ -777,8 +1033,50 @@ impl App {
             self.get("recent", "/me/player/recently-played?limit=30"),
             self.poll_playback(),
             self.get("devices", "/me/player/devices"),
-            self.get("queue", "/me/player/queue"),
+            self.fetch_queue(0),
         ])
+    }
+    fn fetch_mix(&mut self, id: String, asked: bool) -> Task<Message> {
+        if !self.mix_pending.insert(id.clone()) && !asked {
+            return Task::none();
+        }
+        Task::perform(mixes::fetch(id.clone()), move |result| {
+            Message::MixResolved(id.clone(), asked, result)
+        })
+    }
+
+    /// Remembers the playlists made by Spotify that something was played from.
+    fn discover_mixes<'a>(&mut self, contexts: impl Iterator<Item = &'a str>) -> Task<Message> {
+        let found: Vec<String> = contexts
+            .filter_map(mixes::id_of_uri)
+            .filter(|id| {
+                mixes::made_by_spotify(id)
+                    && !self.mixes.contains(id)
+                    && !self.mixes.hidden.contains(id)
+                    && !self.playlists.iter().any(|known| known.id == *id)
+            })
+            .collect();
+        Task::batch(found.into_iter().map(|id| self.fetch_mix(id, false)))
+    }
+
+    /// Asks the local player while it is the one playing, otherwise Spotify.
+    /// `delay` gives a just added track time to arrive.
+    fn fetch_queue(&self, delay: u64) -> Task<Message> {
+        let Some(client) = self.client.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                match soloist_events::queue().await {
+                    Some(queue) => Ok(queue),
+                    None => {
+                        backend::api(&client, reqwest::Method::GET, "/me/player/queue", None).await
+                    }
+                }
+            },
+            |result| Message::Response("queue".into(), result),
+        )
     }
     /// Data that follows the track which is playing.
     fn track_changed(&self) -> Task<Message> {
@@ -786,7 +1084,7 @@ impl App {
             return Task::none();
         };
         Task::batch([
-            self.get("queue", "/me/player/queue"),
+            self.fetch_queue(0),
             self.get("recent", "/me/player/recently-played?limit=30"),
             self.get(
                 &format!("contains:{}", item.uri),
@@ -800,13 +1098,13 @@ impl App {
             self.results.clear();
             return Task::none();
         }
+        let kind = match self.search_kind {
+            "all" => "track,artist,album,playlist",
+            kind => kind,
+        };
         self.get(
             "search",
-            &format!(
-                "/search?q={}&type={}&limit=10",
-                encode(&q),
-                self.search_kind
-            ),
+            &format!("/search?q={}&type={}&limit=10", encode(&q), encode(kind)),
         )
     }
     fn fetch_art(&mut self, list: &[Item]) -> Task<Message> {
@@ -826,10 +1124,36 @@ impl App {
         )
     }
 
+    /// Whether a request failed because the sign-in is no longer valid.
+    fn lost_session(msg: &Message) -> bool {
+        matches!(
+            msg,
+            Message::Response(_, Err(error))
+            | Message::PlaybackStarted(Err(error))
+            | Message::TransportDone(_, Err(error))
+            | Message::PlaybackPolled(_, Err(error))
+                if error.contains(backend::SIGNED_OUT)
+        )
+    }
+
+    /// Signs out and offers to sign in again.
+    fn expire_session(&mut self) -> Task<Message> {
+        let task = self.handle(Message::Logout);
+        self.play_pending = false;
+        self.notice = backend::SIGNED_OUT.into();
+        self.open(Modal::Connect);
+        task
+    }
+
     fn update(&mut self, msg: Message) -> Task<Message> {
         let before = self.notice.clone();
         self.now = Instant::now();
-        let task = self.handle(msg);
+        let task = if self.signed_in() && Self::lost_session(&msg) {
+            self.expire_session()
+        } else {
+            self.handle(msg)
+        };
+        let task = Task::batch([task, self.follow_lyrics()]);
         self.update_media();
         if self.notice != before {
             if before.is_empty() {
@@ -846,8 +1170,169 @@ impl App {
         task
     }
 
+    /// Fetches the words of the track now shown and keeps the sung line in view.
+    fn follow_lyrics(&mut self) -> Task<Message> {
+        if self.page != Page::Lyrics {
+            // Coming back scrolls to the sung line again.
+            if let Some(words) = &mut self.words {
+                words.line = None;
+                words.following = true;
+                words.moving = false;
+                words.glide = None;
+            }
+            return Task::none();
+        }
+        let (Some(client), Some(item)) = (&self.client, &self.current) else {
+            return Task::none();
+        };
+        if !item.is_track() {
+            return Task::none();
+        }
+        if self
+            .words
+            .as_ref()
+            .is_none_or(|words| words.uri != item.uri)
+        {
+            self.words = Some(Words {
+                uri: item.uri.clone(),
+                result: None,
+                line: None,
+                changed: self.now,
+                following: true,
+                moving: false,
+                glide: None,
+            });
+            self.main_scroll = 0.0;
+            let uri = item.uri.clone();
+            return Task::batch([
+                operation::snap_to(MAIN_ID, scrollable::RelativeOffset::START),
+                Task::perform(lyrics::fetch(client.clone(), item.clone()), move |result| {
+                    Message::LyricsLoaded(uri.clone(), result)
+                }),
+            ]);
+        }
+        let position = self.progress;
+        let Some(words) = &mut self.words else {
+            return Task::none();
+        };
+        let Some(Ok(Some(found))) = &words.result else {
+            return Task::none();
+        };
+        if !found.synced {
+            return Task::none();
+        }
+        let line = found.line_at(position);
+        if line != words.line {
+            words.line = line;
+            words.changed = self.now;
+            words.moving = true;
+        }
+        if !words.following {
+            return Task::none();
+        }
+        let moving = std::mem::take(&mut words.moving);
+        let (line, glide) = (words.line, words.glide);
+        let now = self.now;
+        let mut glide = glide;
+        if moving {
+            // A new target is approached from wherever the page is by now.
+            let from = glide.map_or(self.main_scroll, |glide| glide.at(now));
+            let to = self.lyrics_offset(line.unwrap_or(0));
+            glide = Some(if self.preferences.animations {
+                Glide {
+                    from,
+                    to,
+                    since: now,
+                }
+            } else {
+                Glide {
+                    from: to,
+                    to,
+                    since: now,
+                }
+            });
+        }
+        let Some(active) = glide else {
+            return Task::none();
+        };
+        let y = active.at(now);
+        let finished = active.done(now) || active.from == active.to;
+        self.main_scroll = y;
+        if let Some(words) = &mut self.words {
+            words.glide = (!finished).then_some(active);
+        }
+        operation::scroll_to(MAIN_ID, scrollable::AbsoluteOffset { x: 0.0, y })
+    }
+
+    /// The user took over the scrolling of the lyrics.
+    fn stop_following(&mut self) {
+        if self.page == Page::Lyrics
+            && self.menu.is_none()
+            && self.modal.is_none()
+            && let Some(words) = &mut self.words
+        {
+            words.following = false;
+            words.glide = None;
+        }
+    }
+
     fn handle(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::LyricsLoaded(uri, result) => {
+                if let Some(words) = self.words.as_mut().filter(|words| words.uri == uri) {
+                    words.result = Some(result);
+                }
+                Task::none()
+            }
+            Message::LyricsRetry => {
+                self.words = None;
+                Task::none()
+            }
+            Message::ToggleLyrics => {
+                if self.page == Page::Lyrics {
+                    self.handle(Message::Back)
+                } else {
+                    self.handle(Message::Go(Page::Lyrics))
+                }
+            }
+            Message::Scrolled(y) => {
+                self.main_scroll = y;
+                Task::none()
+            }
+            Message::Wheel => {
+                if self.over_main(pointer()) {
+                    self.stop_following();
+                }
+                Task::none()
+            }
+            Message::Pressed => {
+                // Pressing the scrollbar takes over as the wheel does.
+                if self.over_scrollbar(pointer()) {
+                    self.stop_following();
+                }
+                Task::none()
+            }
+            Message::SyncLyrics => {
+                if let Some(words) = &mut self.words {
+                    words.following = true;
+                    words.moving = true;
+                }
+                Task::none()
+            }
+            Message::SeekTo(position) => {
+                if self.loading.is_some() || self.current.is_none() {
+                    return Task::none();
+                }
+                if let Some(words) = &mut self.words {
+                    words.following = true;
+                    words.moving = true;
+                }
+                self.invalidate_playback();
+                self.progress = position;
+                self.playback_anchor =
+                    (self.playing && self.signed_in()).then(|| (Instant::now(), position));
+                self.handle(Message::CommitSeek)
+            }
             Message::PlaybackPolled(revision, result) => {
                 self.poll_pending = false;
                 if revision != self.playback_revision {
@@ -878,6 +1363,11 @@ impl App {
                     return Task::none();
                 }
                 if let Err(error) = result {
+                    // The device that held the track is gone.
+                    if self.playing && playback::device_lost(&error) {
+                        self.set_playing(false);
+                        return self.resume_playback(false);
+                    }
                     self.set_playing(self.transport.confirmed.unwrap_or(false));
                     self.notice = error;
                     self.poll_after = Instant::now();
@@ -917,17 +1407,43 @@ impl App {
                     self.next_pages.remove("artist");
                     self.detail_note = "";
                     self.detail_loading = self.signed_in();
+                    self.artist_top.clear();
+                    self.artist_art.clear();
                 }
                 let task = match &page {
+                    // The Web API keeps the tracks of Spotify's playlists to itself.
+                    Page::Playlist(id, _)
+                        if self.mixes.contains(id) || mixes::made_by_spotify(id) =>
+                    {
+                        match self.client.clone() {
+                            Some(client) => {
+                                let id = id.clone();
+                                Task::perform(private::tracks(client, id.clone()), move |result| {
+                                    Message::MixTracks(id.clone(), result)
+                                })
+                            }
+                            None => Task::none(),
+                        }
+                    }
                     Page::Playlist(id, _) => {
                         self.get("playlist", &format!("/playlists/{id}/items?limit=50"))
                     }
                     Page::Album(id, _) => {
                         self.get("album", &format!("/albums/{id}/tracks?limit=50"))
                     }
-                    Page::Artist(id, _) => {
-                        self.get("artist", &format!("/artists/{id}/albums?limit=50"))
-                    }
+                    Page::Artist(id, name) => Task::batch([
+                        self.get("artist", &format!("/artists/{id}/albums?limit=50")),
+                        self.get("artist_info", &format!("/artists/{id}")),
+                        // Spotify no longer offers an artist's top tracks; search
+                        // returns the most popular ones.
+                        self.get(
+                            "artist_top",
+                            &format!(
+                                "/search?q={}&type=track&limit=10",
+                                encode(&format!("artist:\"{name}\""))
+                            ),
+                        ),
+                    ]),
                     // Lists are fetched again so they match the account.
                     Page::Home | Page::Recent => {
                         self.get("recent", "/me/player/recently-played?limit=30")
@@ -994,28 +1510,30 @@ impl App {
             }
             Message::SettingsTab(tab) => {
                 self.settings_tab = tab;
-                if tab == SettingsTab::Playback {
-                    self.outputs = local_player::audio_outputs();
+                if tab != SettingsTab::Playback {
+                    return Task::none();
                 }
-                Task::none()
+                // Reading the Windows registry takes long enough to freeze the page.
+                Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(local_player::audio_outputs)
+                            .await
+                            .unwrap_or_default()
+                    },
+                    Message::Outputs,
+                )
             }
             Message::OpenSettings(tab) => {
-                let _ = self.handle(Message::SettingsTab(tab));
-                self.handle(Message::Go(Page::Settings))
+                let outputs = self.handle(Message::SettingsTab(tab));
+                Task::batch([outputs, self.handle(Message::Go(Page::Settings))])
             }
             Message::Set(pref) => {
-                let restart = matches!(
-                    pref,
-                    Pref::Normalization(_) | Pref::AudioDevice(_) | Pref::Exclusive(_)
-                );
+                let old = self.preferences.clone();
                 match pref {
                     Pref::Compact(value) => self.preferences.compact = value,
                     Pref::LocalFallback(value) => self.preferences.local_fallback = value,
                     Pref::Accent(value) => self.preferences.accent = value.into(),
-                    Pref::Theme(value) => {
-                        self.preferences.theme = value.into();
-                        self.backdrop = Some(visuals::backdrop(value == "plum"));
-                    }
+                    Pref::Theme(value) => self.preferences.theme = value.into(),
                     Pref::Normalization(value) => self.preferences.normalization = value,
                     Pref::CheckUpdates(value) => self.preferences.check_updates = value,
                     Pref::ReduceMotion(value) => {
@@ -1027,17 +1545,32 @@ impl App {
                     Pref::Autostart(value) => self.preferences.autostart_player = value,
                     Pref::AudioDevice(value) => self.preferences.audio_device = value,
                     Pref::Exclusive(value) => self.preferences.exclusive_audio = value,
+                    Pref::ResumeLast(value) => {
+                        self.preferences.resume_last = value;
+                        if !value {
+                            resume::clear();
+                        }
+                    }
                 }
                 self.save_preferences();
-                if restart {
-                    self.restart_player()
+                if old.theme != self.preferences.theme || old.accent != self.preferences.accent {
+                    self.apply_theme();
+                }
+                // Choosing the value already in use must not interrupt the music.
+                if old.normalization != self.preferences.normalization
+                    || old.audio_device != self.preferences.audio_device
+                    || old.exclusive_audio != self.preferences.exclusive_audio
+                {
+                    self.restart_player(&old.device_name)
                 } else {
                     Task::none()
                 }
             }
             Message::ClearData => {
                 self.preferences = backend::Settings::default();
-                self.backdrop = Some(visuals::backdrop(false));
+                self.volume = self.preferences.volume;
+                self.apply_theme();
+                resume::clear();
                 // Downloaded covers are fetched again when they are next shown.
                 self.art.clear();
                 self.notice = "Wyczyszczono lokalne ustawienia i pamięć okładek.".into();
@@ -1050,15 +1583,26 @@ impl App {
             }
             Message::PlaybackStarted(result) => {
                 self.play_pending = false;
+                // Starting the player can take long; the wait for sound begins now.
+                if result.is_ok()
+                    && let Some(loading) = &mut self.loading
+                {
+                    loading.since = Instant::now();
+                }
                 self.poll_after = if result.is_ok() {
                     Instant::now() + Duration::from_millis(1200)
                 } else {
                     Instant::now()
                 };
                 match result {
+                    Ok(()) if std::mem::take(&mut self.volume_unsent) => {
+                        let volume = self.handle(Message::CommitVolume);
+                        Task::batch([volume, self.poll_soon()])
+                    }
                     Ok(()) => self.poll_soon(),
                     Err(e) => {
                         self.loading = None;
+                        self.set_playing(false);
                         self.notice = e;
                         self.poll_playback()
                     }
@@ -1080,6 +1624,7 @@ impl App {
                 match r {
                     Ok(c) => {
                         self.clear_library();
+                        self.mixes = mixes::load();
                         self.client = Some(c);
                         self.notice = "Konto Spotify połączone. Miłego słuchania!".into();
                         self.page = Page::Home;
@@ -1095,10 +1640,25 @@ impl App {
             Message::Restored(Some(client)) if self.client.is_none() && !self.busy => {
                 self.restoring = false;
                 self.clear_library();
+                self.mixes = mixes::load();
                 self.client = Some(client);
-                self.refresh()
+                let cover = self.restore_last();
+                let warm = if self.player_wanted {
+                    self.warm_up()
+                } else {
+                    Task::none()
+                };
+                Task::batch([cover, self.refresh(), warm])
             }
             Message::Restored(client) => {
+                // A refused session is deleted while being restored.
+                if client.is_none()
+                    && self.restoring
+                    && !backend::data_dir().join("session.bin").is_file()
+                {
+                    self.restoring = false;
+                    return self.expire_session();
+                }
                 if client.is_none() && self.restoring {
                     self.notice = "Nie udało się przywrócić sesji Spotify. Połącz konto ponownie albo uruchom Sonvyr później.".into();
                 }
@@ -1107,6 +1667,11 @@ impl App {
             }
             Message::Logout => {
                 local_player::stop();
+                self.player_wanted = false;
+                self.resume_after_restart = false;
+                resume::clear();
+                mixes::clear();
+                private::forget();
                 session_store::clear();
                 self.client = None;
                 self.invalidate_playback();
@@ -1116,6 +1681,7 @@ impl App {
                 self.menu = None;
                 self.modal = None;
                 self.photo.clear();
+                self.words = None;
                 self.clear_library();
                 self.page = Page::Home;
                 self.notice = "Wylogowano z konta Spotify.".into();
@@ -1167,10 +1733,17 @@ impl App {
             }
             Message::Toggle => {
                 if self.client.is_none() {
+                    if self.restoring {
+                        self.notice = "Jeszcze łączę się ze Spotify…".into();
+                        return Task::none();
+                    }
                     return self.ask_to_connect();
                 }
                 if self.play_pending {
                     return Task::none();
+                }
+                if self.detached && !self.playing && self.current.is_some() {
+                    return self.resume_playback(false);
                 }
                 if self.current.is_none() && !self.playing {
                     if let Some(track) = self.recent.first().cloned() {
@@ -1182,6 +1755,7 @@ impl App {
                 self.loading = None;
                 let command = self.transport.toggle(self.playing);
                 self.set_playing(!self.playing);
+                self.persist();
                 if let Some((id, playing)) = command {
                     self.send_transport(id, playing)
                 } else {
@@ -1194,6 +1768,10 @@ impl App {
                     return self.ask_to_connect();
                 }
                 if self.play_pending || self.transport.pending() {
+                    return Task::none();
+                }
+                if self.detached {
+                    self.notice = "Najpierw wznów odtwarzanie.".into();
                     return Task::none();
                 }
                 self.invalidate_playback();
@@ -1227,6 +1805,10 @@ impl App {
             Message::CommitSeek => {
                 self.seek_dragging = false;
                 self.invalidate_playback();
+                if self.detached {
+                    self.persist();
+                    return Task::none();
+                }
                 self.command(
                     reqwest::Method::PUT,
                     &format!("/me/player/seek?position_ms={}", self.progress),
@@ -1236,6 +1818,12 @@ impl App {
             Message::CommitVolume => {
                 self.volume_dragging = false;
                 self.invalidate_playback();
+                self.preferences.volume = self.volume;
+                self.save_preferences();
+                if self.detached || !self.signed_in() {
+                    self.volume_unsent = true;
+                    return Task::none();
+                }
                 self.command(
                     reqwest::Method::PUT,
                     &format!(
@@ -1244,6 +1832,16 @@ impl App {
                     ),
                     None,
                 )
+            }
+            Message::Mute => {
+                let level = if self.volume > 0.0 {
+                    self.muted_volume = self.volume;
+                    0.0
+                } else {
+                    self.muted_volume.max(0.1)
+                };
+                let _ = self.handle(Message::Volume(level));
+                self.handle(Message::CommitVolume)
             }
             Message::Shuffle => {
                 if !self.signed_in() {
@@ -1292,8 +1890,22 @@ impl App {
                     None,
                 )
             }
+            Message::Dequeue(uri) => {
+                self.menu = None;
+                if let Some(n) = self
+                    .queue
+                    .iter()
+                    .position(|item| item.queued && item.uri == uri)
+                {
+                    self.queue.remove(n);
+                    self.skipped.push(uri);
+                    self.notice = "Usunięto z kolejki.".into();
+                }
+                Task::none()
+            }
             Message::Enqueue(uri) => {
                 self.menu = None;
+                self.skipped.retain(|skipped| *skipped != uri);
                 if !self.signed_in() {
                     return self.ask_to_connect();
                 }
@@ -1315,7 +1927,7 @@ impl App {
             },
             Message::Show(modal) => {
                 self.menu = None;
-                if !self.signed_in() && modal == Modal::NewPlaylist {
+                if !self.signed_in() && matches!(modal, Modal::NewPlaylist | Modal::AddMix) {
                     return self.ask_to_connect();
                 }
                 match &modal {
@@ -1323,6 +1935,7 @@ impl App {
                         self.device_name_input = self.preferences.device_name.clone();
                     }
                     Modal::NewPlaylist => self.playlist_name.clear(),
+                    Modal::AddMix => self.mix_link.clear(),
                     _ => {}
                 }
                 self.open(modal);
@@ -1380,7 +1993,10 @@ impl App {
                     WindowAction::Drag => window::drag(id),
                     WindowAction::Minimize => window::minimize(id, true),
                     WindowAction::Maximize => window::toggle_maximize(id),
-                    WindowAction::Close => window::close(id),
+                    WindowAction::Close => {
+                        self.persist();
+                        window::close(id)
+                    }
                     WindowAction::Resize(direction) => window::drag_resize(id, direction),
                 }
             }
@@ -1397,6 +2013,86 @@ impl App {
                 Task::none()
             }
             Message::Media(event) => self.media_event(event),
+            Message::MixLink(link) => {
+                self.mix_link = link;
+                Task::none()
+            }
+            Message::AddMix => {
+                let Some(id) = mixes::id_of_link(&self.mix_link) else {
+                    self.notice = "To nie jest link do playlisty Spotify.".into();
+                    return Task::none();
+                };
+                self.modal = None;
+                self.fetch_mix(id, true)
+            }
+            Message::MixResolved(id, asked, result) => {
+                self.mix_pending.remove(&id);
+                if !self.signed_in() || (!asked && self.mixes.hidden.contains(&id)) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(mix) => {
+                        self.mixes.hidden.retain(|hidden| *hidden != id);
+                        self.mixes.put(mix.clone());
+                        mixes::save(&self.mixes);
+                        let cover = self.fetch_art(std::slice::from_ref(&mix));
+                        if asked {
+                            Task::batch([cover, self.handle(Message::Go(menu::page_of(&mix)))])
+                        } else {
+                            cover
+                        }
+                    }
+                    Err(error) => {
+                        if asked {
+                            self.notice = error;
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::RemoveMix(id) => {
+                self.menu = None;
+                self.mixes.remove(&id);
+                mixes::save(&self.mixes);
+                Task::none()
+            }
+            Message::SavedMixes(result) => {
+                if !self.signed_in() {
+                    return Task::none();
+                }
+                match result {
+                    Ok(ids) => {
+                        let new: Vec<String> = ids
+                            .into_iter()
+                            .filter(|id| {
+                                !self.mixes.contains(id) && !self.mixes.hidden.contains(id)
+                            })
+                            .collect();
+                        // New ones go to the front, so the last is asked first.
+                        Task::batch(new.into_iter().rev().map(|id| self.fetch_mix(id, false)))
+                    }
+                    Err(error) => {
+                        self.notice = format!("Playlisty od Spotify: {error}");
+                        Task::none()
+                    }
+                }
+            }
+            Message::MixTracks(id, result) => {
+                // The user may have moved on while the tracks were loading.
+                if !matches!(&self.page, Page::Playlist(shown, _) if *shown == id) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(tracks) => self.response("playlist".into(), Ok(tracks)),
+                    Err(error) => {
+                        self.detail_loading = false;
+                        self.detail_note =
+                            "Nie udało się pobrać listy utworów. Playlistę nadal można odtworzyć.";
+                        self.notice = format!("Playlisty od Spotify: {error}");
+                        Task::none()
+                    }
+                }
+            }
             Message::PlaylistName(name) => {
                 self.playlist_name = name;
                 Task::none()
@@ -1425,10 +2121,37 @@ impl App {
             }
             Message::Device(id) => {
                 self.menu = None;
+                // Keep the music going on the newly chosen device.
+                if self.detached
+                    && let Some(last) = self.last()
+                    && let Some(client) = self.client.clone()
+                {
+                    self.detached = false;
+                    self.play_pending = true;
+                    self.start_loading(Some(last.item.uri.clone()));
+                    self.resume_at = Some((last.item.uri.clone(), last.progress));
+                    self.playing = true;
+                    let body = last.request();
+                    return Task::perform(
+                        async move {
+                            backend::api(
+                                &client,
+                                reqwest::Method::PUT,
+                                &format!("/me/player/play?device_id={}", encode(&id)),
+                                Some(body),
+                            )
+                            .await
+                            .map(|_| ())
+                        },
+                        Message::PlaybackStarted,
+                    );
+                }
+                let play = self.playing;
+                self.invalidate_playback();
                 self.command(
                     reqwest::Method::PUT,
                     "/me/player",
-                    Some(json!({"device_ids":[id],"play":false})),
+                    Some(json!({"device_ids":[id],"play":play})),
                 )
             }
             Message::DeviceNameInput(name) => {
@@ -1441,11 +2164,14 @@ impl App {
                 if name.is_empty() || name.starts_with('-') {
                     return Task::none();
                 }
-                self.preferences.device_name = name.into();
+                let old = std::mem::replace(&mut self.preferences.device_name, name.into());
                 self.modal = None;
                 self.notice = "Zapisano nazwę urządzenia.".into();
                 self.save_preferences();
-                self.restart_player()
+                if old == self.preferences.device_name {
+                    return Task::none();
+                }
+                self.restart_player(&old)
             }
             Message::SoloistKey(value) => {
                 self.soloist_key = value;
@@ -1487,6 +2213,8 @@ impl App {
             }
             Message::LocalStop => {
                 local_player::stop();
+                self.player_wanted = false;
+                self.resume_after_restart = false;
                 self.notice = "Zatrzymano Soloist.".into();
                 Task::none()
             }
@@ -1501,14 +2229,24 @@ impl App {
             }
             Message::LocalReady(r) => {
                 self.local_starting = false;
-                self.notice = match r {
-                    Ok(()) => format!(
-                        "Soloist działa. Przy pierwszym uruchomieniu wybierz {} w aplikacji Spotify.",
-                        self.preferences.device_name
-                    ),
-                    Err(e) => format!("Soloist — {e}"),
-                };
-                self.get("devices", "/me/player/devices")
+                let resume = std::mem::take(&mut self.resume_after_restart);
+                let devices = self.get("devices", "/me/player/devices");
+                match r {
+                    Ok(()) => {
+                        self.player_wanted = true;
+                        if resume {
+                            self.notice = "Wznawiam utwór…".into();
+                            return Task::batch([devices, self.resume_playback(true)]);
+                        }
+                        self.notice = "Odtwarzacz Sonvyr działa.".into();
+                        return Task::batch([devices, self.warm_up()]);
+                    }
+                    Err(e) => {
+                        self.player_wanted = false;
+                        self.notice = format!("Soloist — {e}");
+                    }
+                }
+                devices
             }
             Message::HistoryTab(history) => {
                 self.history_tab = history;
@@ -1517,6 +2255,8 @@ impl App {
             Message::Panel => {
                 self.panel_open = !self.panel_open;
                 self.panel_anim.go_mut(self.panel_open, self.now);
+                self.preferences.show_panel = self.panel_open;
+                self.save_preferences();
                 Task::none()
             }
             Message::Hover(key) => {
@@ -1545,9 +2285,37 @@ impl App {
                 }
             }
             Message::FocusSearch => iced::widget::operation::focus(SEARCH_ID),
-            Message::Tick => self.poll_playback(),
+            Message::Tick => {
+                // Soloist can exit on its own, for example when its audio
+                // device disappears. Bring it back, but not in a loop.
+                if self.player_wanted
+                    && !self.local_starting
+                    && !self.soloist_busy
+                    && self.player_restarted.elapsed() > Duration::from_secs(60)
+                    && !local_player::running()
+                {
+                    self.player_restarted = Instant::now();
+                    self.local_starting = true;
+                    if self.device_name == self.preferences.device_name {
+                        self.resume_after_restart = self.playing;
+                        self.set_playing(false);
+                        self.detached = true;
+                    }
+                    return Task::perform(local_player::restart(), Message::LocalReady);
+                }
+                // Tracks can be queued from a phone too.
+                if self.panel_open && self.queue_at.elapsed() >= Duration::from_secs(5) {
+                    self.queue_at = Instant::now();
+                    return Task::batch([self.poll_playback(), self.fetch_queue(0)]);
+                }
+                self.poll_playback()
+            }
             Message::Frame => {
                 self.frame(Instant::now());
+                Task::none()
+            }
+            Message::Outputs(outputs) => {
+                self.outputs = outputs;
                 Task::none()
             }
             Message::Art(url, pixels) => {
@@ -1618,6 +2386,17 @@ impl App {
                 .saturating_add(now.duration_since(anchor).as_millis() as u64)
                 .min(self.current.as_ref().map_or(0, |i| i.duration));
         }
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|loading| !self.play_pending && loading.since.elapsed() >= LOAD_LIMIT)
+        {
+            self.loading = None;
+            self.playback_anchor = self.playing.then_some((now, self.progress));
+        }
+        if self.playing && self.saved_at.elapsed() >= Duration::from_secs(5) {
+            self.persist();
+        }
         if !self.notice.is_empty() && now >= self.notice_until {
             self.notice.clear();
         }
@@ -1667,6 +2446,7 @@ impl App {
         if i.is_track() {
             self.current = Some(i.clone());
         }
+        self.detached = false;
         self.progress = 0;
         self.playing = true;
         let in_page = self.playlist_tracks.iter().any(|t| t.uri == i.uri);
@@ -1696,6 +2476,13 @@ impl App {
         } else {
             json!({"uris":[i.uri]})
         };
+        self.context = match body["context_uri"].as_str() {
+            Some(context) => context.into(),
+            None if liked => LIKED.into(),
+            None => String::new(),
+        };
+        self.skipped.clear();
+        self.resume_at = None;
         self.play_pending = true;
         self.notice.clear();
         let fallback = self.preferences.local_fallback;
@@ -1735,6 +2522,18 @@ impl App {
             }
             _ => Task::none(),
         }
+    }
+
+    /// Whether the shown track plays from this playlist, album or artist.
+    fn plays(&self, uri: &str) -> bool {
+        if self.current.is_none() || self.context.is_empty() {
+            return false;
+        }
+        // Spotify also writes playlists as `spotify:user:…:playlist:…`.
+        self.context == uri
+            || uri
+                .strip_prefix("spotify:playlist:")
+                .is_some_and(|id| self.context.ends_with(&format!(":playlist:{id}")))
     }
 
     /// The playlist promoted on the home screen.
@@ -1784,6 +2583,10 @@ impl App {
                     self.detail_loading = false;
                     self.detail_note = "Spotify nie udostępnia zawartości tej pozycji.";
                 }
+                // Warming up is only a head start; playing still works without it.
+                if key == "warmed" {
+                    return Task::none();
+                }
                 if key == "playback" {
                     self.sync_error = true;
                     self.playback_anchor = None;
@@ -1796,6 +2599,12 @@ impl App {
         };
         let mut art_list = Vec::new();
         let mut tracks_shown = false;
+        let discovered = if key == "recent" {
+            let contexts = v["items"].as_array().into_iter().flatten();
+            self.discover_mixes(contexts.filter_map(|item| item["context"]["uri"].as_str()))
+        } else {
+            Task::none()
+        };
         let base_key = key.trim_end_matches("_more");
         let search_plural = format!("{}s", self.search_kind);
         let page = if base_key == "search" {
@@ -1853,10 +2662,27 @@ impl App {
                 self.recent.retain(|i| seen.insert(i.uri.clone()));
                 art_list = self.recent.clone();
                 tracks_shown = true;
+                // Nothing saved from an earlier launch: offer Spotify's last track.
+                if self.current.is_none()
+                    && self.preferences.resume_last
+                    && let Some(last) = self.recent.first()
+                {
+                    self.current = Some(last.clone());
+                    self.progress = 0;
+                    self.detached = true;
+                }
             }
             "search" => {
                 self.searching = false;
-                self.results = items(&v[&search_plural]);
+                self.results = if self.search_kind == "all" {
+                    // Kept in this order; the page splits them into sections.
+                    ["tracks", "artists", "albums", "playlists"]
+                        .iter()
+                        .flat_map(|kind| items(&v[*kind]))
+                        .collect()
+                } else {
+                    items(&v[&search_plural])
+                };
                 art_list = self.results.clone();
                 tracks_shown = true;
             }
@@ -1889,20 +2715,34 @@ impl App {
                 self.playlist_tracks.extend(art_list.clone());
                 tracks_shown = true;
             }
+            "artist_info" => {
+                let artist = parse_item(&v);
+                if matches!(&self.page, Page::Artist(id, _) if *id == artist.id) {
+                    self.artist_art = artist.art.clone();
+                    art_list = vec![artist];
+                }
+            }
+            "artist_top" => {
+                if let Page::Artist(id, _) = &self.page {
+                    self.artist_top = items(&v["tracks"])
+                        .into_iter()
+                        .filter(|track| track.artists.iter().any(|artist| artist.id == *id))
+                        .collect();
+                    art_list = self.artist_top.clone();
+                    tracks_shown = true;
+                }
+            }
+            "warmed" => return self.get("devices", "/me/player/devices"),
             "devices" => {
                 self.devices = v["devices"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|d| Item {
+                    .map(|d| Device {
                         name: string(d, "name"),
                         id: string(d, "id"),
-                        subtitle: if d["is_active"].as_bool() == Some(true) {
-                            "Aktywne urządzenie".into()
-                        } else {
-                            string(d, "type")
-                        },
-                        ..Default::default()
+                        kind: string(d, "type"),
+                        active: d["is_active"].as_bool() == Some(true),
                     })
                     .collect();
             }
@@ -1914,6 +2754,11 @@ impl App {
                     .map(parse_item)
                     .filter(|i| !i.uri.is_empty())
                     .collect();
+                for uri in &self.skipped {
+                    if let Some(n) = self.queue.iter().position(|item| item.uri == *uri) {
+                        self.queue.remove(n);
+                    }
+                }
                 art_list = self.queue.iter().take(10).cloned().collect();
             }
             "created" => {
@@ -1924,7 +2769,7 @@ impl App {
             "added" => self.notice = "Utwór został dodany do playlisty.".into(),
             "enqueued" => {
                 self.notice = "Dodano do kolejki.".into();
-                return self.get("queue", "/me/player/queue");
+                return self.fetch_queue(700);
             }
             "playback" => return self.apply_playback(&v),
             "command" => {
@@ -1942,7 +2787,13 @@ impl App {
         } else {
             Task::none()
         };
-        Task::batch([self.fetch_art(&art_list), liked])
+        // The sidebar lists every playlist, not only the first page.
+        let rest = if base_key == "playlists" {
+            self.handle(Message::More("playlists"))
+        } else {
+            Task::none()
+        };
+        Task::batch([self.fetch_art(&art_list), liked, rest, discovered])
     }
 
     fn apply_playback(&mut self, v: &Value) -> Task<Message> {
@@ -1952,6 +2803,27 @@ impl App {
                 return self.poll_soon();
             }
             self.loading = None;
+        }
+        // Until the restored track is played again, a paused report about it, or
+        // about one that never started, says less than what was saved.
+        if self.detached
+            && self.loading.is_none()
+            && v["is_playing"].as_bool() != Some(true)
+            && let Some(current) = &self.current
+            && (v["item"]["uri"].as_str() == Some(current.uri.as_str())
+                || v["progress_ms"].as_u64().unwrap_or(0) == 0)
+        {
+            self.set_playing(false);
+            return Task::none();
+        }
+        // Nothing is loaded anywhere: keep showing the last track, paused.
+        if v["item"].is_null() && v["is_playing"].as_bool() != Some(true) && self.current.is_some()
+        {
+            self.set_playing(false);
+            self.detached = true;
+            self.device_name.clear();
+            self.device_kind.clear();
+            return Task::none();
         }
         let old_uri = self.current.as_ref().map(|i| i.uri.clone());
         let was_playing = self.playing && self.playback_anchor.is_some();
@@ -1969,17 +2841,58 @@ impl App {
             self.repeat = "off".into();
         }
         self.device_name = string(&v["device"], "name");
+        self.device_kind = string(&v["device"], "type");
+        // Liked songs play as a plain list, which Spotify reports without a name.
+        let context = string(&v["context"], "uri");
+        if !(self.context == LIKED && (context.is_empty() || context.ends_with(":collection"))) {
+            self.context = context;
+        }
+        self.detached = false;
         if let Some(vol) = v["device"]["volume_percent"].as_f64() {
             self.volume = vol as f32 / 100.0;
         }
         self.current = (!v["item"].is_null()).then(|| parse_item(&v["item"]));
         let art: Vec<Item> = self.current.iter().cloned().collect();
-        let follow = if old_uri != self.current.as_ref().map(|i| i.uri.clone()) {
+        let changed = old_uri != self.current.as_ref().map(|i| i.uri.clone());
+        if changed || was_playing != self.playing {
+            self.persist();
+        }
+        let follow = if changed {
             self.track_changed()
         } else {
             Task::none()
         };
-        Task::batch([self.fetch_art(&art), follow])
+        // A player that has only just started may begin the track from zero.
+        let mut rewind = Task::none();
+        if self.playing
+            && let Some((uri, position)) = self.resume_at.take()
+            && self.current.as_ref().is_some_and(|item| item.uri == uri)
+            && self.progress + 5000 < position
+        {
+            self.invalidate_playback();
+            self.progress = position;
+            self.playback_anchor = Some((Instant::now(), position));
+            rewind = self.command(
+                reqwest::Method::PUT,
+                &format!("/me/player/seek?position_ms={position}"),
+                None,
+            );
+        }
+        // A track removed from the queue has reached its turn.
+        let skip = changed
+            && self.playing
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|item| self.skipped.contains(&item.uri));
+        let skip = if skip {
+            let uri = self.current.as_ref().map(|item| item.uri.clone());
+            self.skipped.retain(|skipped| Some(skipped) != uri.as_ref());
+            self.handle(Message::Next)
+        } else {
+            Task::none()
+        };
+        Task::batch([self.fetch_art(&art), follow, skip, rewind])
     }
 }
 
@@ -2040,6 +2953,9 @@ async fn download_art(url: String) -> (String, Option<(u32, u32, Vec<u8>)>) {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.persist();
+        self.preferences.volume = self.volume;
+        let _ = backend::save_settings(&self.preferences);
         local_player::stop();
     }
 }

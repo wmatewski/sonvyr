@@ -86,4 +86,5 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sonvyr"
   DeleteRegKey HKCU "Software\Sonvyr"
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\Sonvyr.Desktop"
 SectionEnd

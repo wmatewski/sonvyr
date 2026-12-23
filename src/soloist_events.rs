@@ -1,66 +1,78 @@
-//! Soloist is the authority for local playback. Web API snapshots must never
-//! overwrite this stream: Spotify can report an older Connect track/volume.
+//! Questions put to the local Soloist player. It knows its own queue, which the
+//! Web API often reports empty for it.
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
 
-#[derive(Clone, Debug)]
-pub enum Event {
-    Ready(mpsc::Sender<Value>),
-    Data(Value),
-    Disconnected,
-}
-
-pub fn events() -> impl futures_util::Stream<Item = Event> {
-    iced::stream::channel(32, async |mut output| {
-        loop {
-            let Some(endpoint) = crate::local_player::endpoint() else {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+/// The upcoming tracks, shaped like the Web API's queue. `None` when Soloist is
+/// not running or another device is the one playing.
+pub async fn queue() -> Option<Value> {
+    let endpoint = crate::local_player::endpoint()?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(endpoint).await.ok()?;
+        let request = json!({"type":"command","command":"get_queue"}).to_string();
+        socket.send(Message::Text(request.into())).await.ok()?;
+        while let Some(Ok(frame)) = socket.next().await {
+            let Message::Text(text) = frame else {
                 continue;
             };
-            let connection = tokio::time::timeout(Duration::from_secs(3),
-                tokio_tungstenite::connect_async(endpoint)).await;
-            if let Ok(Ok((mut socket, _))) = connection {
-                let (commands, mut requests) = mpsc::channel::<Value>(32);
-                let _ = output.send(Event::Ready(commands)).await;
-                let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
-                loop {
-                    tokio::select! {
-                        frame = socket.next() => {
-                            match frame {
-                                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                                    if let Ok(value) = serde_json::from_str::<Value>(&text)
-                                        && output.send(Event::Data(value)).await.is_err() { return; }
-                                }
-                                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(bytes))) => {
-                                    if socket.send(tokio_tungstenite::tungstenite::Message::Pong(bytes)).await.is_err() { break; }
-                                }
-                                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
-                                _ => {}
-                            }
-                        }
-                        Some(request) = requests.recv() => {
-                            if socket.send(tokio_tungstenite::tungstenite::Message::Text(request.to_string().into())).await.is_err() { break; }
-                        }
-                        _ = heartbeat.tick() => {
-                            let message = json!({"type":"command","command":"get_state"}).to_string();
-                            if socket.send(tokio_tungstenite::tungstenite::Message::Text(message.into())).await.is_err() { break; }
-                        }
-                    }
-                }
-                if output.send(Event::Disconnected).await.is_err() { return; }
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match value["type"].as_str() {
+                Some("auth_state") if value["is_active"].as_bool() == Some(false) => return None,
+                Some("queue_changed") => return Some(upcoming(&value)),
+                _ => {}
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        None
     })
+    .await
+    .ok()?
+}
+
+fn upcoming(event: &Value) -> Value {
+    let tracks: Vec<Value> = event["upcoming"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let mut track = entity(&entry["item"]);
+            track["queued"] = json!(entry["source"] == "queue");
+            track
+        })
+        .collect();
+    json!({ "queue": tracks })
 }
 
 pub fn entity(value: &Value) -> Value {
     let d = &value["decorations"];
-    let creators = d["creators"].as_array().into_iter().flatten().map(|creator|
-        json!({"name":creator["entity"]["decorations"]["identity"]["name"].as_str().unwrap_or("")})).collect::<Vec<_>>();
-    let images = d["visual_identity"]["cover"].as_array().cloned().unwrap_or_default();
+    let creators = d["creators"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|creator| {
+            let creator = &creator["entity"];
+            json!({"name":creator["decorations"]["identity"]["name"].as_str().unwrap_or(""),
+                "id":creator["uri"].as_str().unwrap_or("").rsplit(':').next().unwrap_or("")})
+        })
+        .collect::<Vec<_>>();
+    // Largest first and with widths, like the Web API, so the same cover is used.
+    let images = d["visual_identity"]["cover"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(|image| {
+            let width = match image["size"].as_str() {
+                Some("small") => 64,
+                Some("default") => 300,
+                _ => 640,
+            };
+            json!({"url":image["url"],"width":width})
+        })
+        .collect::<Vec<_>>();
     json!({"uri":value["uri"],"id":value["uri"].as_str().unwrap_or("").rsplit(':').next().unwrap_or(""),
         "name":d["identity"]["name"],"artists":creators,
         "duration_ms":d["playback"]["duration_ms"],
@@ -80,5 +92,16 @@ mod tests {
         assert_eq!(item["artists"][0]["name"], "Artist");
         assert_eq!(item["duration_ms"], 234000);
         assert_eq!(item["album"]["name"], "Album");
+    }
+
+    #[test]
+    fn the_players_queue_reads_like_spotifys() {
+        let event = serde_json::json!({"type":"queue_changed","upcoming":[{"item":{
+            "uri":"spotify:track:next","decorations":{"identity":{"name":"Next"},
+            "visual_identity":{"cover":[{"url":"s","size":"small"},{"url":"m","size":"default"},
+                {"url":"l","size":"large"}]}}}}]});
+        let item = crate::model::parse_item(&super::upcoming(&event)["queue"][0]);
+        assert_eq!(item.name, "Next");
+        assert_eq!(item.art, "m");
     }
 }

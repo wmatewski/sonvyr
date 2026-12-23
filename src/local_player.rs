@@ -65,6 +65,24 @@ pub fn stop() {
         let _ = child.start_kill();
     }
 }
+/// Whether Soloist is installed and has a key, so that it can be started.
+pub fn ready() -> bool {
+    executable().is_file() && root().join("configured").exists()
+}
+/// Whether the Soloist process is alive.
+pub fn running() -> bool {
+    PLAYER
+        .lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+}
+/// Starts again after the old process has released its data folder.
+pub async fn restart() -> Result<(), String> {
+    stop();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    start().await
+}
 pub fn status() -> String {
     let mut player = PLAYER.lock().unwrap();
     if let Some(child) = player.as_mut() {
@@ -120,10 +138,29 @@ pub async fn install() -> Result<(), String> {
     }
     stop();
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // A player left over from an earlier run keeps its file locked against being
+    // overwritten, but not against being renamed out of the way.
+    for entry in std::fs::read_dir(&destination)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.path().extension().is_some_and(|x| x == "old") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis());
     for (name, contents) in files {
         let temporary = destination.join(format!("{name}.download"));
         std::fs::write(&temporary, contents).map_err(|e| e.to_string())?;
-        std::fs::rename(temporary, destination.join(name)).map_err(|e| e.to_string())?;
+        let target = destination.join(name);
+        if target.exists() {
+            std::fs::rename(&target, destination.join(format!("{name}.{stamp}.old")))
+                .map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(temporary, target).map_err(|e| e.to_string())?;
     }
     let output = command()
         .arg("--version")
@@ -133,6 +170,7 @@ pub async fn install() -> Result<(), String> {
     if !output.status.success() {
         return Err("Nie można uruchomić pobranego Soloist.".into());
     }
+    let _ = std::fs::write(root().join("version"), env!("CARGO_PKG_VERSION"));
     Ok(())
 }
 pub async fn save_key(key: String) -> Result<(), String> {
@@ -170,7 +208,32 @@ pub async fn save_key(key: String) -> Result<(), String> {
     std::fs::write(root().join("configured"), b"1").map_err(|e| e.to_string())?;
     Ok(())
 }
+/// Soloist is updated together with Sonvyr: whenever the app's version differs
+/// from the one that last downloaded it, and when Spotify has retired the build.
 pub async fn start() -> Result<(), String> {
+    {
+        // Starting the app and pressing play can ask at the same moment; only
+        // one of them downloads.
+        static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _update = UPDATE.lock().await;
+        let downloaded_by = std::fs::read_to_string(root().join("version")).unwrap_or_default();
+        if ready() && !running() && downloaded_by != env!("CARGO_PKG_VERSION") {
+            // Offline, the player that is already there still works.
+            let _ = install().await;
+        }
+    }
+    match launch().await {
+        Err(error) if error == EXPIRED => {
+            install().await?;
+            launch().await
+        }
+        result => result,
+    }
+}
+
+const EXPIRED: &str = "Ta wersja Soloist wygasła.";
+
+async fn launch() -> Result<(), String> {
     let _operation = OPERATIONS.lock().await;
     if status().starts_with("Soloist działa") {
         return Ok(());
@@ -189,7 +252,10 @@ pub async fn start() -> Result<(), String> {
     if preferences.exclusive_audio {
         soloist.arg("--exclusive");
     }
+    let volume = (preferences.volume.clamp(0.0, 1.0) * 100.0).round() as u32;
     let mut child = soloist
+        .arg("--initial-volume")
+        .arg(volume.to_string())
         .arg("--device-name")
         .arg(&preferences.device_name)
         .args(["--integrator-name", "Sonvyr", "--data-dir"])
@@ -213,9 +279,9 @@ pub async fn start() -> Result<(), String> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     if let Some(code) = child.try_wait().map_err(|e| e.to_string())? {
         return Err(if code.code() == Some(10) {
-            "Wersja Soloist wygasła. Pobierz aktualizację w ustawieniach.".into()
+            EXPIRED.into()
         } else {
-            "Soloist zakończył działanie. Sprawdź klucz API i zaktualizuj Soloist.".into()
+            "Soloist zakończył działanie. Sprawdź klucz API.".into()
         });
     }
     let mut player = PLAYER.lock().unwrap();

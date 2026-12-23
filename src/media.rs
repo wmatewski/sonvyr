@@ -24,6 +24,73 @@ pub fn events() -> impl Stream<Item = MediaControlEvent> {
     })
 }
 
+pub const APP_ID: &str = "Sonvyr.Desktop";
+
+/// Gives the application id a name and icon, which Windows shows next to the
+/// media controls instead of "Unknown app".
+pub fn register_identity() {
+    #[cfg(windows)]
+    {
+        // A failure only leaves the generic name in the media flyout.
+        let _ = start_menu_shortcut();
+        use std::os::windows::process::CommandExt;
+        let icon = crate::backend::data_dir().join("app-icon.png");
+        let _ = std::fs::create_dir_all(crate::backend::data_dir());
+        let _ = std::fs::write(&icon, include_bytes!("../assets/sonvyr.png"));
+        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_ID}");
+        let icon = icon.to_string_lossy();
+        for (name, value) in [("DisplayName", "Sonvyr"), ("IconUri", icon.as_ref())] {
+            let _ = std::process::Command::new("reg")
+                .args(["add", &key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"])
+                .creation_flags(0x08000000)
+                .output();
+        }
+    }
+}
+
+/// Windows names the sender of media controls after the Start menu shortcut
+/// that carries its application id. An existing shortcut keeps its target.
+#[cfg(windows)]
+fn start_menu_shortcut() -> windows::core::Result<()> {
+    use windows::{
+        Win32::{
+            Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize, IPersistFile, STGM_READWRITE, StructuredStorage::PROPVARIANT,
+            },
+            UI::Shell::{IShellLinkW, PropertiesSystem::IPropertyStore, ShellLink},
+        },
+        core::{HSTRING, Interface},
+    };
+    let Some(roaming) = std::env::var_os("APPDATA") else {
+        return Ok(());
+    };
+    let folder =
+        std::path::PathBuf::from(roaming).join(r"Microsoft\Windows\Start Menu\Programs\Sonvyr");
+    let path = folder.join("Sonvyr.lnk");
+    let file = HSTRING::from(path.as_os_str());
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = (|| {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let stored: IPersistFile = link.cast()?;
+            if path.is_file() {
+                stored.Load(&file, STGM_READWRITE)?;
+            } else if let Ok(executable) = std::env::current_exe() {
+                let _ = std::fs::create_dir_all(&folder);
+                link.SetPath(&HSTRING::from(executable.as_os_str()))?;
+            }
+            let properties: IPropertyStore = link.cast()?;
+            properties.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(APP_ID))?;
+            properties.Commit()?;
+            stored.Save(&file, true)
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
 pub struct Media {
     controls: MediaControls,
     /// Track, playing state and a coarse position that Windows was last told.

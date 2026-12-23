@@ -1,4 +1,6 @@
-//! Colours and widget styles of the floating glass design.
+//! Themes, colours and widget styles.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use iced::{
     Background, Border, Color, Degrees, Font, Shadow, Theme, Vector, font,
     gradient::Linear,
@@ -15,26 +17,105 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     }
 }
 
-pub const BASE: Color = rgba(20, 27, 49, 255);
-pub const TEXT: Color = rgba(246, 247, 255, 255);
-pub const MUTED: Color = rgba(185, 191, 210, 255);
-pub const SOFT: Color = rgba(212, 216, 230, 255);
-pub const INK: Color = rgba(23, 16, 35, 255);
-pub const LINE: Color = rgba(255, 255, 255, 26);
-pub const GLASS_BORDER: Color = rgba(225, 233, 255, 53);
-pub const ROW: Color = rgba(228, 220, 255, 18);
+pub const TEXT: Color = rgba(255, 255, 255, 255);
+pub const MUTED: Color = rgba(170, 173, 185, 255);
+pub const SOFT: Color = rgba(216, 218, 228, 255);
+pub const INK: Color = rgba(12, 12, 16, 255);
+pub const LINE: Color = rgba(255, 255, 255, 24);
+pub const ROW: Color = rgba(255, 255, 255, 22);
 pub const CLEAR: Color = Color::TRANSPARENT;
 
-pub const LAVENDER: Color = rgba(188, 155, 234, 255);
-pub const MINT: Color = rgba(134, 220, 194, 255);
-pub const ROSE: Color = rgba(230, 158, 199, 255);
+/// The surfaces of one theme.
+pub struct Palette {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Window background.
+    pub base: Color,
+    /// Sidebar, content and now-playing columns.
+    pub panel: Color,
+    /// Menus and dialogs.
+    pub raised: Color,
+    /// Whether the blurred landscape shows behind the panels.
+    pub glass: bool,
+}
+
+pub const THEMES: [Palette; 5] = [
+    Palette {
+        id: "dark",
+        name: "Ciemny",
+        base: rgba(0, 0, 0, 255),
+        panel: rgba(18, 18, 18, 255),
+        raised: rgba(40, 40, 40, 255),
+        glass: false,
+    },
+    Palette {
+        id: "black",
+        name: "Czerń OLED",
+        base: rgba(0, 0, 0, 255),
+        panel: rgba(0, 0, 0, 255),
+        raised: rgba(24, 24, 24, 255),
+        glass: false,
+    },
+    Palette {
+        id: "graphite",
+        name: "Grafit",
+        base: rgba(22, 24, 29, 255),
+        panel: rgba(32, 35, 42, 255),
+        raised: rgba(47, 51, 61, 255),
+        glass: false,
+    },
+    Palette {
+        id: "midnight",
+        name: "Północ",
+        base: rgba(20, 27, 49, 255),
+        panel: rgba(13, 16, 32, 180),
+        raised: rgba(48, 55, 82, 252),
+        glass: true,
+    },
+    Palette {
+        id: "plum",
+        name: "Śliwka",
+        base: rgba(40, 35, 56, 255),
+        panel: rgba(23, 16, 35, 186),
+        raised: rgba(62, 48, 82, 252),
+        glass: true,
+    },
+];
+
+pub const ACCENTS: [(&str, &str, Color); 7] = [
+    ("green", "Zieleń", rgba(30, 215, 96, 255)),
+    ("mint", "Mięta", rgba(134, 220, 194, 255)),
+    ("blue", "Błękit", rgba(105, 176, 255, 255)),
+    ("lavender", "Lawenda", rgba(188, 155, 234, 255)),
+    ("rose", "Róża", rgba(240, 140, 192, 255)),
+    ("coral", "Koral", rgba(255, 122, 104, 255)),
+    ("amber", "Bursztyn", rgba(255, 190, 72, 255)),
+];
+
+/// The chosen theme and accent, read by the widget styles.
+static THEME: AtomicUsize = AtomicUsize::new(0);
+static ACCENT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set(theme: &str, accent_name: &str) {
+    let theme = THEMES.iter().position(|p| p.id == theme).unwrap_or(0);
+    let accent = ACCENTS.iter().position(|a| a.0 == accent_name).unwrap_or(0);
+    THEME.store(theme, Ordering::Relaxed);
+    ACCENT.store(accent, Ordering::Relaxed);
+}
+
+pub fn palette() -> &'static Palette {
+    &THEMES[THEME.load(Ordering::Relaxed)]
+}
 
 pub fn accent(name: &str) -> Color {
-    match name {
-        "mint" => MINT,
-        "rose" => ROSE,
-        _ => LAVENDER,
-    }
+    ACCENTS
+        .iter()
+        .find(|a| a.0 == name)
+        .map_or(ACCENTS[0].2, |a| a.2)
+}
+
+fn current_accent() -> Color {
+    ACCENTS[ACCENT.load(Ordering::Relaxed)].2
 }
 
 pub fn hex(color: Color) -> String {
@@ -97,13 +178,7 @@ pub fn raised(radius: f32) -> container::Style {
             offset: Vector::new(0.0, 24.0),
             blur_radius: 60.0,
         },
-        ..fill(
-            gradient(
-                145.0,
-                &[(0.0, rgba(70, 79, 105, 250)), (1.0, rgba(39, 47, 71, 250))],
-            ),
-            border(GLASS_BORDER, radius),
-        )
+        ..fill(palette().raised.into(), border(LINE, radius))
     }
 }
 
@@ -149,20 +224,14 @@ pub fn row_button(selected: bool, radius: f32) -> impl Fn(&Theme, button::Status
     }
 }
 
-/// The filled accent button ("Odtwórz") and the round play control.
+/// The filled accent button and the sign-in actions.
 pub fn primary(accent: Color, radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let lift = if hovered(status) { 0.10 } else { 0.0 };
+        let lift = if hovered(status) { 0.18 } else { 0.0 };
         let mut style = button_base(
-            Some(gradient(
-                145.0,
-                &[
-                    (0.0, mix(accent, Color::WHITE, 0.24 + lift)),
-                    (1.0, mix(accent, rgba(120, 80, 190, 255), 0.22 - lift)),
-                ],
-            )),
+            Some(Background::Color(mix(accent, Color::WHITE, lift))),
             INK,
-            border(rgba(233, 215, 255, 50), radius),
+            border(CLEAR, radius),
         );
         if matches!(status, button::Status::Disabled) {
             style.background = Some(Background::Color(rgba(255, 255, 255, 24)));
@@ -170,6 +239,16 @@ pub fn primary(accent: Color, radius: f32) -> impl Fn(&Theme, button::Status) ->
         }
         style
     }
+}
+
+/// The white round play control of the player bar.
+pub fn play_control(_: &Theme, status: button::Status) -> button::Style {
+    let shade = if hovered(status) {
+        rgba(255, 255, 255, 255)
+    } else {
+        rgba(232, 232, 236, 255)
+    };
+    button_base(Some(Background::Color(shade)), INK, border(CLEAR, 19.0))
 }
 
 pub fn secondary(radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -203,26 +282,6 @@ pub fn chip(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> b
     }
 }
 
-pub fn settings_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        button_base(
-            Some(Background::Color(if active {
-                rgba(228, 216, 255, 22)
-            } else if hovered(status) {
-                rgba(255, 255, 255, 12)
-            } else {
-                CLEAR
-            })),
-            if active {
-                rgba(245, 234, 255, 255)
-            } else {
-                rgba(199, 205, 221, 255)
-            },
-            border(CLEAR, 16.0),
-        )
-    }
-}
-
 pub fn search(_: &Theme, _: text_input::Status) -> text_input::Style {
     text_input::Style {
         background: Background::Color(CLEAR),
@@ -230,7 +289,10 @@ pub fn search(_: &Theme, _: text_input::Status) -> text_input::Style {
         icon: MUTED,
         placeholder: rgba(193, 198, 214, 255),
         value: TEXT,
-        selection: rgba(188, 155, 234, 100),
+        selection: Color {
+            a: 0.4,
+            ..current_accent()
+        },
     }
 }
 
@@ -240,7 +302,7 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
         background: Background::Color(rgba(255, 255, 255, 10)),
         border: border(
             if focused {
-                LAVENDER
+                current_accent()
             } else {
                 rgba(255, 255, 255, 40)
             },
@@ -250,25 +312,24 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
+/// White progress that turns to the accent, with a handle, under the pointer.
 pub fn range(accent: Color) -> impl Fn(&Theme, slider::Status) -> slider::Style {
     move |_, status| {
-        let radius = if matches!(status, slider::Status::Active) {
-            6.0
-        } else {
-            7.0
-        };
+        let idle = matches!(status, slider::Status::Active);
         slider::Style {
             rail: slider::Rail {
                 backgrounds: (
-                    Background::Color(accent),
-                    Background::Color(rgba(211, 217, 238, 48)),
+                    Background::Color(if idle { TEXT } else { accent }),
+                    Background::Color(rgba(255, 255, 255, 46)),
                 ),
-                width: 3.0,
+                width: 4.0,
                 border: border(CLEAR, 2.0),
             },
             handle: slider::Handle {
-                shape: slider::HandleShape::Circle { radius },
-                background: Background::Color(rgba(238, 233, 255, 255)),
+                shape: slider::HandleShape::Circle {
+                    radius: if idle { 0.01 } else { 6.0 },
+                },
+                background: Background::Color(TEXT),
                 border_width: 0.0,
                 border_color: CLEAR,
             },
@@ -300,20 +361,28 @@ pub fn select(_: &Theme, _: pick_list::Status) -> pick_list::Style {
 
 pub fn select_menu(_: &Theme) -> menu::Style {
     menu::Style {
-        background: Background::Color(rgba(48, 55, 82, 255)),
-        border: border(GLASS_BORDER, 10.0),
+        background: Background::Color(palette().raised),
+        border: border(LINE, 10.0),
         text_color: TEXT,
         selected_text_color: INK,
-        selected_background: Background::Color(LAVENDER),
+        selected_background: Background::Color(current_accent()),
         shadow: Shadow::default(),
     }
 }
 
 /// The darker surfaces of the sidebar, content and now-playing columns.
 pub fn panel(radius: f32) -> container::Style {
+    let palette = palette();
     fill(
-        Background::Color(rgba(13, 16, 32, 176)),
-        border(rgba(225, 233, 255, 22), radius),
+        Background::Color(palette.panel),
+        border(
+            if palette.glass {
+                rgba(225, 233, 255, 22)
+            } else {
+                CLEAR
+            },
+            radius,
+        ),
     )
 }
 
@@ -329,5 +398,18 @@ pub fn caption(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style
             TEXT,
             border(CLEAR, 8.0),
         )
+    }
+}
+
+/// Text that opens something, such as an artist's name: it brightens under the
+/// pointer.
+pub fn link(color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: None,
+        text_color: match status {
+            button::Status::Hovered | button::Status::Pressed => Color::WHITE,
+            _ => color,
+        },
+        ..Default::default()
     }
 }

@@ -6,6 +6,8 @@ Sonvyr is an independent, open-source Windows music desk built with Rust, Iced, 
 
 - Browse saved tracks, playlists and recently played music.
 - Search tracks, albums, artists and playlists, browse releases, and create or add tracks to playlists.
+- Play playlists made by Spotify (Discover Weekly, Daily Mix, editorial lists). The ones saved to your library appear with their tracks; others are picked up from your listening history or added from a share link. The Web API hides these playlists, so Sonvyr reads them through Spotify's private interface using [librespot](https://github.com/librespot-org/librespot). This is unofficial, may conflict with Spotify's terms and can stop working at any time.
+- Follow the lyrics of the current track, line by line in time with the music; click a line to jump to it. The microphone button in the player bar opens them. Spotify's lyrics are read through its private interface; when it has no timed ones, Sonvyr asks [LRCLIB](https://lrclib.net), sending the title, artist, album and length of the track.
 - Manage the active queue and control playback, volume, shuffle and repeat.
 - Select Spotify Connect devices and optionally start the local Soloist player.
 - Install per user with a Windows installer, Start menu shortcuts and an entry in Installed apps.

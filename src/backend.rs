@@ -17,6 +17,14 @@ use url::Url;
 pub const REDIRECT: &str = "http://127.0.0.1:8898/callback";
 pub const REPOSITORY: &str = "wmatewski/sonvyr";
 pub const CLIENT_ID: &str = "6b5ff9a0dd954d31a14fc75e83de6eb3";
+/// The error of a request that only signing in again can fix.
+pub const SIGNED_OUT: &str = "Sesja Spotify wygasła. Zaloguj się ponownie.";
+
+/// Whether Spotify refused to renew the session, as opposed to being unreachable.
+fn refused(error: &str) -> bool {
+    error.contains("status code 400") || error.contains("status code 401")
+}
+
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -36,26 +44,34 @@ pub struct Settings {
     pub exclusive_audio: bool,
     /// Revision of the visual design the preferences were saved with.
     pub design: u32,
+    /// Show the last played track, paused, after a restart.
+    pub resume_last: bool,
+    pub show_panel: bool,
+    /// Player volume from 0 to 1, as it was when the app was last used.
+    pub volume: f32,
 }
 
 pub const DEVICE_NAME: &str = "Sonvyr Desktop";
-const DESIGN: u32 = 2;
+const DESIGN: u32 = 4;
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             compact: false,
             local_fallback: true,
-            accent: "lavender".into(),
+            accent: "green".into(),
             normalization: false,
             check_updates: true,
             animations: true,
-            theme: "midnight".into(),
+            theme: "dark".into(),
             device_name: DEVICE_NAME.into(),
-            autostart_player: false,
+            autostart_player: true,
             audio_device: String::new(),
             exclusive_audio: false,
             design: DESIGN,
+            resume_last: true,
+            show_panel: true,
+            volume: 0.5,
         }
     }
 }
@@ -85,9 +101,16 @@ fn parse_settings(bytes: &[u8]) -> Option<Settings> {
     let saved: Value = serde_json::from_slice(bytes).ok()?;
     let design = saved["design"].as_u64().unwrap_or(1);
     let mut settings: Settings = serde_json::from_value(saved).ok()?;
-    if design < u64::from(DESIGN) {
-        // The old mint palette belonged to the previous design.
+    if design < 2 {
+        // The old mint palette belonged to the first design.
         settings.accent = "lavender".into();
+    }
+    if design < 3 {
+        settings.theme = "dark".into();
+    }
+    if design < u64::from(DESIGN) {
+        // The player now starts with the app unless switched off again.
+        settings.autostart_player = true;
         settings.design = DESIGN;
     }
     Some(settings)
@@ -120,6 +143,8 @@ pub async fn login(id: String) -> Result<AuthCodePkceSpotify, String> {
             "user-modify-playback-state",
             "user-read-currently-playing",
             "user-read-recently-played",
+            // Lets the same sign-in read Spotify's own playlists.
+            crate::private::SCOPE,
         ]
         .into_iter()
         .map(String::from)
@@ -230,7 +255,10 @@ pub async fn restore(id: String) -> Option<AuthCodePkceSpotify> {
         config,
     );
     // Keep the saved session on failure: being offline must not sign the user out.
-    if client.auto_reauth().await.is_err() {
+    if let Err(error) = client.auto_reauth().await {
+        if refused(&error.to_string()) {
+            session_store::clear();
+        }
         return None;
     }
     session_store::activate();
@@ -253,13 +281,17 @@ pub async fn api(
     }
     let token = {
         let _refresh = REFRESH_LOCK.lock().await;
-        client
-            .auto_reauth()
-            .await
-            .map_err(|e| format!("Session expired: {e}"))?;
+        client.auto_reauth().await.map_err(|e| {
+            let error = e.to_string();
+            if refused(&error) {
+                SIGNED_OUT.to_string()
+            } else {
+                format!("Nie można połączyć się ze Spotify: {error}")
+            }
+        })?;
         let guard = client.get_token();
         let guard = guard.lock().await.map_err(|_| "Token lock failed")?;
-        let token = guard.as_ref().ok_or("Please sign in again.")?;
+        let token = guard.as_ref().ok_or(SIGNED_OUT)?;
         let _ = session_store::save(token);
         token.access_token.clone()
     };
@@ -292,6 +324,9 @@ pub async fn api(
             .ok()
             .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
             .unwrap_or_default();
+        if status == reqwest::StatusCode::UNAUTHORIZED || detail.contains("client scope") {
+            return Err(SIGNED_OUT.into());
+        }
         return Err(format!(
             "Spotify returned {status}{}{}",
             if detail.is_empty() {
