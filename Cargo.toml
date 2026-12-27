@@ -8,7 +8,7 @@ description = "An independent native desktop music companion for Spotify"
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "image-without-codecs", "svg", "crisp", "web-colors", "thread-pool"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 rspotify = { version = "0.16", features = ["client-reqwest", "reqwest-native-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
 reqwest = { version = "0.13", features = ["json"] }
